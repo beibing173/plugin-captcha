@@ -1,18 +1,27 @@
 ﻿(function(){
     'use strict';
     var config=null;
+    var params=new URLSearchParams(location.search);
+    var skipped=false;
     function log(){var a=['[Captcha]'];for(var i=0;i<arguments.length;i++)a.push(arguments[i]);console.log.apply(console,a);}
+    function q(name){return params.get(name);}
+
     function pwInputs(){
-        var inputs=document.querySelectorAll('input[type=\"password\"]');
+        var inputs=document.querySelectorAll('input[type="password"]');
         var result=[];
         for(var i=0;i<inputs.length;i++)if(inputs[i].closest('form'))result.push(inputs[i]);
         return result;
     }
     function anchorInput(){
         var pws=pwInputs();
-        if(pws.length===0)return null;
-        if(pws.length>=2)return pws[pws.length-1];
-        return pws[0];
+        if(pws.length>0)return pws.length>=2?pws[pws.length-1]:pws[0];
+        // Halo 改版兜底：不再只依赖 type=password 的输入框
+        var alt=document.querySelector('form #plainPassword')
+            ||document.querySelector('form input[name="plainPassword"]')
+            ||document.querySelector('form input[name="password"]');
+        if(alt)return alt;
+        var form=document.querySelector('form');
+        return form?form.querySelector('input[type="text"],input[type="email"]'):null;
     }
     function ensureWidget(){
         var input=anchorInput();if(!input)return null;
@@ -24,15 +33,48 @@
         else(input.parentElement||document.body).appendChild(w);
         return w;
     }
+    function showNotice(msg){
+        var w=document.getElementById('captcha-widget');
+        if(!w||!w.parentElement)return;
+        var old=document.getElementById('captcha-notice');if(old)old.remove();
+        var n=document.createElement('div');n.id='captcha-notice';n.textContent=msg;
+        n.style.cssText='margin:0 0 8px 0;padding:8px 10px;border-radius:4px;background:#fff3f3;color:#c0392b;font-size:13px;line-height:1.6;max-width:400px;';
+        w.parentElement.insertBefore(n,w);
+    }
+    function resetWidget(w,msg){
+        if(!w)return;
+        delete w.dataset.loading;delete w.dataset.rendering;
+        w.dataset.failed='1';
+        w.innerHTML='';
+        w.style.cssText='margin:12px 0 4px 0;padding:8px 0;min-height:50px;max-width:400px;';
+        var box=document.createElement('div');
+        box.style.cssText='display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;color:#c0392b;';
+        var text=document.createElement('span');text.textContent=msg;
+        var btn=document.createElement('button');btn.type='button';btn.textContent='点击重试';
+        btn.style.cssText='height:30px;padding:0 10px;border:1px solid #d9d9d9;border-radius:4px;background:#fff;cursor:pointer;';
+        btn.onclick=function(){
+            w.innerHTML='';delete w.dataset.failed;
+            tryRender();
+        };
+        box.appendChild(text);box.appendChild(btn);w.appendChild(box);
+    }
     function tryRender(){
-        if(!config||!config.enabled)return;
+        if(!config||!config.enabled||skipped)return;
         if(!anchorInput())return;
         var w=document.getElementById('captcha-widget');
+        // rendering 防止 MutationObserver / 定时器在渲染窗口内重入，避免验证码图片被反复刷新
+        if(w&&w.dataset.rendering==='1')return;
         if(w&&w.children.length>0)return;
         if(w&&w.dataset.loading==='1')return;
+        if(w&&w.dataset.failed==='1')return;
         if(!w){w=ensureWidget();if(!w)return;}
-        w.dataset.loading='1';
+        w.dataset.loading='1';w.dataset.rendering='1';
         log('rendering '+config.provider);
+        var fail=function(msg){
+            var cur=document.getElementById('captcha-widget');
+            delete cur.dataset.rendering;
+            resetWidget(cur,msg);
+        };
         if(config.provider==='geetest'&&config.geetestId){
             loadScript('https://static.geetest.com/v4/gt4.js',function(){
                 w=document.getElementById('captcha-widget');if(!w)return;
@@ -41,26 +83,34 @@
                         w=document.getElementById('captcha-widget');if(!w)return;
                         c.appendTo('#captcha-widget');
                         c.onReady(function(){
-                            w=document.getElementById('captcha-widget');if(w)delete w.dataset.loading;
+                            w=document.getElementById('captcha-widget');
+                            if(w){delete w.dataset.loading;delete w.dataset.rendering;}
                             log('geetest READY');
                         });
-                        c.onError(function(e){log('geetest ERROR',JSON.stringify(e));});
+                        c.onError(function(e){
+                            log('geetest ERROR',JSON.stringify(e));
+                            fail('极验验证组件初始化失败，点击重试');
+                        });
                         c.onSuccess(function(){
                             var v=c.getValidate();
                             setHidden(['lot_number','captcha_output','pass_token','gen_time'],v);
                             log('geetest SUCCESS');
                         });
                     });
-                }else{log('initGeetest4 missing');}
-            });
+                }else{fail('极验脚本已加载但初始化接口缺失，点击重试');}
+            },function(){fail('极验验证脚本加载失败（网络或 CSP 拦截），点击重试');});
         }else if(config.provider==='cloudflare'&&config.cloudflareSiteKey){
             loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',function(){
-                w=document.getElementById('captcha-widget');if(!w||!window.turnstile)return;
+                w=document.getElementById('captcha-widget');if(!w||!window.turnstile){
+                    fail('Turnstile 脚本已加载但组件缺失，点击重试');return;
+                }
                 window.turnstile.render('#captcha-widget',{sitekey:config.cloudflareSiteKey});
-                delete w.dataset.loading;
-            });
+                delete w.dataset.loading;delete w.dataset.rendering;
+            },function(){fail('Turnstile 验证脚本加载失败（网络或 CSP 拦截），点击重试');});
         }else if(config.provider==='local'){
             renderLocalCaptcha(w);
+        }else{
+            fail('验证配置不完整，请在插件设置里检查服务商与密钥');
         }
     }
     function renderLocalCaptcha(w){
@@ -80,48 +130,59 @@
         input.onfocus=function(){this.style.borderColor='#4e8bf5';};
         input.onblur=function(){this.style.borderColor='#d9d9d9';};
         var refreshBtn=document.createElement('button');refreshBtn.type='button';
-        refreshBtn.innerHTML='<svg viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" fill=\"currentColor\"><path d=\"M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z\"/><path d=\"M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z\"/></svg>';
+        refreshBtn.innerHTML='<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z"/><path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z"/></svg>';
         refreshBtn.title='刷新验证码';
         refreshBtn.style.cssText='height:44px;width:44px;border:1px solid #d9d9d9;border-radius:4px;background:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;';
-        var refreshCaptcha=function(){img.src=imgUrl+'?t='+Date.now();input.value='';input.focus();};
+        var refreshCaptcha=function(){img.src=imgUrl+'?t='+Date.now();img.style.opacity='1';img.alt='验证码';input.value='';input.focus();};
         img.onclick=refreshCaptcha;refreshBtn.onclick=refreshCaptcha;
+        img.onerror=function(){
+            this.style.opacity='0.5';this.alt='验证码加载失败';
+            showNotice('验证码图片加载失败（可能被限流），点击图片或刷新按钮重试');
+        };
+        w.refreshCaptcha=refreshCaptcha;
         w.appendChild(img);w.appendChild(input);w.appendChild(refreshBtn);
-        delete w.dataset.loading;
+        delete w.dataset.loading;delete w.dataset.rendering;
         log('local captcha rendered');
     }
-    function loadScript(url,cb){
+    /** 外链脚本失败/超时必须解除 loading 状态，否则验证框会永久空白。 */
+    function loadScript(url,cb,onFail){
         var s=document.createElement('script');s.src=url;
-        s.onload=cb||function(){};s.onerror=function(){log('FAILED',url);};
+        var done=false;
+        var fail=function(){if(done)return;done=true;if(onFail)onFail();};
+        s.onload=function(){if(done)return;done=true;if(cb)cb();};
+        s.onerror=function(){log('FAILED',url);fail();};
+        setTimeout(function(){if(!done){log('TIMEOUT',url);fail();}},15000);
         document.head.appendChild(s);
     }
     function setHidden(keys,vals){
         var form=document.querySelector('form')||document.body;
         keys.forEach(function(k){
-            var el=form.querySelector('input[name=\"'+k+'\"]');
+            var el=form.querySelector('input[name="'+k+'"]');
             if(!el){el=document.createElement('input');el.type='hidden';el.name=k;form.appendChild(el);}
             el.value=vals[k]||'';
         });
     }
     function isCaptchaVerified(){
+        if(skipped)return true;
         if(!config||!config.enabled)return true;
         var form=document.querySelector('form');
         if(!form)return true;
         if(config.provider==='geetest'){
-            var lot=form.querySelector('input[name=\"lot_number\"]');
-            var out=form.querySelector('input[name=\"captcha_output\"]');
-            var pas=form.querySelector('input[name=\"pass_token\"]');
-            var gen=form.querySelector('input[name=\"gen_time\"]');
+            var lot=form.querySelector('input[name="lot_number"]');
+            var out=form.querySelector('input[name="captcha_output"]');
+            var pas=form.querySelector('input[name="pass_token"]');
+            var gen=form.querySelector('input[name="gen_time"]');
             return !!(lot&&lot.value&&out&&out.value&&pas&&pas.value&&gen&&gen.value);
         }
         if(config.provider==='cloudflare'){
-            var el=form.querySelector('input[name=\"cf-turnstile-response\"]');
+            var el=form.querySelector('input[name="cf-turnstile-response"]');
             if(el&&el.value)return true;
             var w=document.getElementById('captcha-widget');
             if(w&&window.turnstile&&window.turnstile.getResponse)return !!window.turnstile.getResponse(w);
             return false;
         }
         if(config.provider==='local'){
-            var el=form.querySelector('input[name=\"captcha_code\"]');
+            var el=form.querySelector('input[name="captcha_code"]');
             var expectedLength=config.localCaptchaLength||6;
             return !!(el&&el.value.trim().length===expectedLength);
         }
@@ -142,6 +203,24 @@
         setTimeout(function(){toast.style.opacity='0';toast.style.transition='opacity .3s ease';
             setTimeout(function(){if(toast.parentNode)toast.remove();},300);},2500);
     }
+    /** 管理员开启应急放行后，达到失败阈值会出现这里的跳过按钮。 */
+    function showSkipButton(){
+        if(!config||!config.enabled||!config.allowSkip||skipped)return;
+        if(!(config.skipEligible||q('captcha_skip')==='1'))return;
+        var w=document.getElementById('captcha-widget');if(!w)return;
+        if(document.getElementById('captcha-skip-btn'))return;
+        var btn=document.createElement('button');
+        btn.id='captcha-skip-btn';btn.type='button';btn.textContent='跳过人机验证并继续';
+        btn.style.cssText='height:34px;padding:0 14px;border:1px solid #d9d9d9;border-radius:4px;'
+            +'background:#fff;color:#555;cursor:pointer;font-size:13px;';
+        btn.onclick=function(){
+            skipped=true;
+            var form=document.querySelector('form');
+            if(form&&form.requestSubmit)form.requestSubmit();
+            else if(form)form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));
+        };
+        w.appendChild(btn);
+    }
     function bindFormGuard(){
         var form=document.querySelector('form');
         if(!form)return;
@@ -156,13 +235,34 @@
         },true);
         log('form guard bound');
     }
+    /** 验证失败重定向回来：给出明确原因，并主动刷新一次性验证码。 */
+    function handleErrorRedirect(){
+        if(q('captcha_error')!=='1')return;
+        var fails=q('captcha_fails')||'';
+        var msg='人机验证未通过'+(fails?'（连续失败 '+fails+' 次）':'')+'，已自动刷新验证码，请重新输入。';
+        if(config&&config.allowSkip&&config.skipAfterFailures){
+            msg+=' 连续失败 '+config.skipAfterFailures+' 次后可使用「跳过人机验证」。';
+        }
+        showNotice(msg);
+        setTimeout(function(){
+            var w=document.getElementById('captcha-widget');
+            if(w&&w.refreshCaptcha)w.refreshCaptcha();
+            else{
+                var img=document.querySelector('#captcha-widget img');
+                if(img)img.src=(config&&config.captchaImageUrl||'/captcha_image')+'?t='+Date.now();
+            }
+            showSkipButton();
+        },350);
+    }
     if(window.__captchaConfig){config=window.__captchaConfig;log('cfg',JSON.stringify(config));}
     else{log('FATAL:no cfg');return;}
-    setInterval(function(){
-        var w=document.getElementById('captcha-widget');
-        if(!w||w.children.length===0)tryRender();
-    },600);
-    new MutationObserver(function(){tryRender();}).observe(document.documentElement,{childList:true,subtree:true});
-    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){tryRender();bindFormGuard();});
-    else{tryRender();bindFormGuard();}
+    setInterval(function(){tryRender();showSkipButton();},600);
+    new MutationObserver(function(){tryRender();showSkipButton();})
+        .observe(document.documentElement,{childList:true,subtree:true});
+    function boot(){
+        tryRender();bindFormGuard();showSkipButton();
+        setTimeout(handleErrorRedirect,350);
+    }
+    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot);
+    else boot();
 })();

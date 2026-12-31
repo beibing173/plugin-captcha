@@ -15,6 +15,11 @@ public class CaptchaSetting {
     private Integer localCaptchaWidth = 130;
     private Integer localCaptchaHeight = 48;
 
+    // 应急跳过：连续验证失败达到阈值后，由管理员在后台开启的放行能力
+    private Boolean allowSkip = false;
+    private Integer skipAfterFailures = 3;
+    private Integer skipValidityMinutes = 10;
+
     public String getProvider() { return provider; }
     public void setProvider(String provider) { this.provider = provider; }
 
@@ -45,6 +50,35 @@ public class CaptchaSetting {
 
     public Integer getLocalCaptchaHeight() { return localCaptchaHeight; }
     public void setLocalCaptchaHeight(Integer localCaptchaHeight) { this.localCaptchaHeight = localCaptchaHeight; }
+
+    public Boolean getAllowSkip() { return allowSkip; }
+    public void setAllowSkip(Boolean allowSkip) { this.allowSkip = allowSkip; }
+
+    public boolean isAllowSkip() { return Boolean.TRUE.equals(allowSkip); }
+
+    public Integer getSkipAfterFailures() { return skipAfterFailures; }
+    public void setSkipAfterFailures(Integer skipAfterFailures) { this.skipAfterFailures = skipAfterFailures; }
+
+    /** 跳过阈值限制在 1~20 次，非法配置一律回退到 3 次。 */
+    public int getValidatedSkipAfterFailures() {
+        if (skipAfterFailures == null || skipAfterFailures < 1 || skipAfterFailures > 20) {
+            return 3;
+        }
+        return skipAfterFailures;
+    }
+
+    public Integer getSkipValidityMinutes() { return skipValidityMinutes; }
+    public void setSkipValidityMinutes(Integer skipValidityMinutes) {
+        this.skipValidityMinutes = skipValidityMinutes;
+    }
+
+    /** 凭证有效期限制在 1~60 分钟，非法配置一律回退到 10 分钟。 */
+    public int getValidatedSkipValidityMinutes() {
+        if (skipValidityMinutes == null || skipValidityMinutes < 1 || skipValidityMinutes > 60) {
+            return 10;
+        }
+        return skipValidityMinutes;
+    }
 
     public CaptchaProvider getProviderEnum() {
         return CaptchaProvider.from(provider);

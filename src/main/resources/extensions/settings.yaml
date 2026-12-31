@@ -20,8 +20,24 @@ spec:
               value: cloudflare
         - $formkit: switch
           name: enabled
-          label: "启用人机验证"
+          label: "启用人机验证（总开关）"
           value: true
+          help: "关闭后登录与注册页不再显示验证框，也不再校验"
+        - $formkit: switch
+          name: allowSkip
+          label: "允许连续失败后跳过验证（应急放行）"
+          value: false
+          help: "管理员手动开启/关闭。开启后，同一访客连续验证失败达到设定次数，会出现「跳过人机验证」按钮，避免被锁在后台外"
+        - $formkit: number
+          name: skipAfterFailures
+          label: "连续失败多少次后允许跳过"
+          value: 3
+          help: "仅在上方的应急放行开关开启时生效，范围 1~20"
+        - $formkit: number
+          name: skipValidityMinutes
+          label: "跳过凭证有效期（分钟）"
+          value: 10
+          help: "范围 1~60，凭证为 HttpOnly 签名 Cookie，仅对同一访客有效"
         - $formkit: text
           name: geetestId
           label: "极验 - 验证 ID (Captcha ID)"

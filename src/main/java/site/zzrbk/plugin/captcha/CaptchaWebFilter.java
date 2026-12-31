@@ -2,6 +2,7 @@ package site.zzrbk.plugin.captcha;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
@@ -41,6 +42,7 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
     private final ReactiveSettingFetcher settingFetcher;
     private final List<CaptchaVerifier> verifiers;
     private final CaptchaCodeStore codeStore;
+    private final CaptchaSkipManager skipManager;
 
     // Rate limiting for captcha image: max requests per window
     private static final int MAX_IMAGE_PER_WINDOW = 60;
@@ -49,13 +51,23 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
     private final Semaphore imageConcurrencyLimit = new Semaphore(10);
     private Instant rateWindowStart = Instant.now();
 
+    /** 兼容构造器，供单元测试直接使用。 */
     public CaptchaWebFilter(ReactiveSettingFetcher settingFetcher,
                             List<CaptchaVerifier> verifiers,
                             CaptchaCodeStore codeStore) {
+        this(settingFetcher, verifiers, codeStore, new CaptchaSkipManager());
+    }
+
+    @Autowired
+    public CaptchaWebFilter(ReactiveSettingFetcher settingFetcher,
+                            List<CaptchaVerifier> verifiers,
+                            CaptchaCodeStore codeStore,
+                            CaptchaSkipManager skipManager) {
         this.settingFetcher = settingFetcher;
         this.verifiers = verifiers;
         this.codeStore = codeStore;
-        log.info("PluginCaptcha v1.0.0 filter loaded, verifiers={}", verifiers.size());
+        this.skipManager = skipManager;
+        log.info("PluginCaptcha filter loaded, verifiers={}", verifiers.size());
     }
 
     @Override
@@ -83,24 +95,40 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
         HttpMethod method = exchange.getRequest().getMethod();
 
         if (method == HttpMethod.POST && isCaptchaPage(path)) {
-            return settingFetcher.fetch("basic", CaptchaSetting.class)
+            return settingFetcher.fetch(CaptchaSetting.GROUP, CaptchaSetting.class)
                     .timeout(Duration.ofSeconds(3))
                     .defaultIfEmpty(new CaptchaSetting())
                     .flatMap(setting -> {
                         if (!Boolean.TRUE.equals(setting.getEnabled())) {
+                            skipManager.clearTicket(exchange);
+                            return chain.filter(exchange);
+                        }
+                        // 管理员开启应急放行，且持有有效签名凭证时直接放行
+                        if (setting.isAllowSkip() && skipManager.hasValidTicket(exchange)) {
+                            log.warn("Captcha skipped with valid emergency ticket on {}", path);
+                            skipManager.clearFailures(exchange);
+                            skipManager.clearTicket(exchange);
                             return chain.filter(exchange);
                         }
                         return verifyCaptcha(exchange, setting)
                                 .flatMap(valid -> {
                                     if (valid) {
+                                        skipManager.clearFailures(exchange);
+                                        skipManager.clearTicket(exchange);
                                         return chain.filter(exchange);
                                     }
-                                    return reject(exchange, path);
+                                    int fails = skipManager.recordFailure(exchange);
+                                    boolean ticketIssued = setting.isAllowSkip()
+                                            && fails >= setting.getValidatedSkipAfterFailures()
+                                            && skipManager.issueTicket(exchange, setting);
+                                    return reject(exchange, path, fails, ticketIssued);
                                 });
                     })
                     .onErrorResume(e -> {
-                        log.error("Captcha POST error - rejecting: {}", e.getMessage());
-                        return reject(exchange, path);
+                        // 配置读取或验证码服务异常时不能再把管理员锁在后台外：
+                        // fail-open 并留下明确日志，由管理员在后台关闭插件或排查。
+                        log.error("Captcha POST error - fail-open: {}", e.getMessage());
+                        return chain.filter(exchange);
                     });
         }
 
@@ -143,8 +171,9 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
                             return injectCaptcha(exchange, chain, setting);
                         })
                         .onErrorResume(e -> {
-                            log.error("Captcha GET error - rejecting: {}", e.getMessage());
-                            return reject(exchange, path);
+                            log.error("Captcha GET error - serving page without captcha: {}",
+                                    e.getMessage());
+                            return chain.filter(exchange);
                         });
             }
         }
@@ -192,7 +221,7 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
 
     private Mono<Void> injectCaptcha(ServerWebExchange exchange, WebFilterChain chain,
                                      CaptchaSetting setting) {
-        String configJson = buildConfigJson(setting);
+        String configJson = buildConfigJson(exchange, setting);
         String captchaJsInline = getCaptchaJs();
         String injection = "<script>window.__captchaConfig=" + configJson
                 + ";</script><script>" + captchaJsInline + "</script>";
@@ -268,7 +297,7 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
                 .orElse(Mono.just(false));
     }
 
-    private String buildConfigJson(CaptchaSetting setting) {
+    private String buildConfigJson(ServerWebExchange exchange, CaptchaSetting setting) {
         try {
             Map<String, Object> config = new LinkedHashMap<>();
             config.put("provider", setting.getProviderEnum().name().toLowerCase());
@@ -277,6 +306,10 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
             config.put("cloudflareSiteKey", setting.getCloudflareSiteKey());
             config.put("captchaImageUrl", "/captcha_image");
             config.put("localCaptchaLength", setting.getValidatedLocalCaptchaLength());
+            config.put("allowSkip", setting.isAllowSkip());
+            config.put("skipAfterFailures", setting.getValidatedSkipAfterFailures());
+            config.put("skipEligible", setting.isAllowSkip()
+                    && skipManager.hasValidTicket(exchange));
             return OBJECT_MAPPER.writeValueAsString(config);
         } catch (JsonProcessingException e) {
             return "{}";
@@ -303,10 +336,19 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
         return "console.error('[Captcha] captcha.js failed to load');";
     }
 
-    private Mono<Void> reject(ServerWebExchange exchange, String pagePath) {
+    private Mono<Void> reject(ServerWebExchange exchange, String pagePath,
+                             int fails, boolean ticketIssued) {
         ServerHttpResponse response = exchange.getResponse();
+        // 本地验证码 token 是一次性的：验证失败时已被消费，必须清掉 Cookie，
+        // 让前端重新请求 /captcha_image 领取新 token。否则用户拿旧 token 反复提交会一直失败。
+        skipManager.clearConsumedToken(exchange);
+        String target = "/registration".equals(pagePath) ? "/registration" : "/login";
+        String location = target + "?captcha_error=1&captcha_fails=" + fails;
+        if (ticketIssued) {
+            location += "&captcha_skip=1";
+        }
         response.setStatusCode(HttpStatus.FOUND);
-        response.getHeaders().setLocation(URI.create(pagePath + "?captcha_error=1"));
+        response.getHeaders().setLocation(URI.create(location));
         return response.setComplete();
     }
 }
