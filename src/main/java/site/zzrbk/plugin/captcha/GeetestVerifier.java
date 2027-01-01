@@ -38,13 +38,24 @@ public class GeetestVerifier implements CaptchaVerifier {
             if (lotNumber == null || captchaOutput == null || passToken == null || genTime == null) {
                 // 前端显示「验证通过」但服务端收不到字段，多半是隐藏字段插到了别的 form。
                 log.warn("Geetest: missing form fields (lot_number={}, captcha_output={}, "
-                                + "pass_token={}, gen_time={}) - check captcha.js form anchor",
-                        lotNumber != null, captchaOutput != null, passToken != null, genTime != null);
+                                + "pass_token={}, gen_time={}), received field names={} "
+                                + "- 极验4.0依赖插件注入隐藏字段，请确认已升级到 1.1.1+",
+                        lotNumber != null, captchaOutput != null, passToken != null, genTime != null,
+                        formData.keySet());
                 return Mono.just(false);
             }
 
+            // 从极验控制台复制时常带首尾空格/换行，会直接让 sign_token 校验失败
             String captchaId = setting.getGeetestId();
             String captchaKey = setting.getGeetestKey();
+            if (captchaId != null && !captchaId.equals(captchaId.trim())) {
+                log.warn("Geetest: captcha id has surrounding whitespace, trimmed automatically");
+                captchaId = captchaId.trim();
+            }
+            if (captchaKey != null && !captchaKey.equals(captchaKey.trim())) {
+                log.warn("Geetest: captcha key has surrounding whitespace, trimmed automatically");
+                captchaKey = captchaKey.trim();
+            }
 
             if (captchaId == null || captchaKey == null
                     || captchaId.isBlank() || captchaKey.isBlank()) {
@@ -92,7 +103,7 @@ public class GeetestVerifier implements CaptchaVerifier {
                         log.error("Geetest API error (network/timeout/http status): {}", e.toString());
                         return Mono.just(false);
                     });
-        });
+        }).defaultIfEmpty(false);
     }
 
     /**
