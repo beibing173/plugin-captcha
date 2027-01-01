@@ -15,6 +15,11 @@ public class CaptchaSetting {
     private String capApiEndpoint = "";
     private String capSecretKey = "";
     private String capWidgetScriptUrl = "";
+    // Corptcha（corptcha.com）：官方云端服务，国内节点，无需自建服务端
+    private String corptchaSiteKey = "";
+    private String corptchaSecret = "";
+    private String corptchaApiBaseUrl = "";
+    private String corptchaWidgetScriptUrl = "";
     private Integer localCaptchaLength = LOCAL_CAPTCHA_LENGTH;
     private Integer localCaptchaWidth = 130;
     private Integer localCaptchaHeight = 48;
@@ -74,6 +79,52 @@ public class CaptchaSetting {
             return defaultUrl;
         }
         String url = capWidgetScriptUrl.trim();
+        return (url.startsWith("https://") || url.startsWith("http://")) ? url : defaultUrl;
+    }
+
+    public String getCorptchaSiteKey() { return corptchaSiteKey; }
+    public void setCorptchaSiteKey(String corptchaSiteKey) {
+        this.corptchaSiteKey = corptchaSiteKey;
+    }
+
+    public String getCorptchaSecret() { return corptchaSecret; }
+    public void setCorptchaSecret(String corptchaSecret) {
+        this.corptchaSecret = corptchaSecret;
+    }
+
+    public String getCorptchaApiBaseUrl() { return corptchaApiBaseUrl; }
+    public void setCorptchaApiBaseUrl(String corptchaApiBaseUrl) {
+        this.corptchaApiBaseUrl = corptchaApiBaseUrl;
+    }
+
+    public String getCorptchaWidgetScriptUrl() { return corptchaWidgetScriptUrl; }
+    public void setCorptchaWidgetScriptUrl(String corptchaWidgetScriptUrl) {
+        this.corptchaWidgetScriptUrl = corptchaWidgetScriptUrl;
+    }
+
+    /** Site ID 常带首尾空格/换行，统一清理后再下发给前端或放进校验请求体。 */
+    public String getTrimmedCorptchaSiteKey() {
+        return corptchaSiteKey == null ? "" : corptchaSiteKey.trim();
+    }
+
+    /** 校验服务基址：留空走官方云端，去掉结尾斜杠，只允许 http/https。 */
+    public String getValidatedCorptchaApiBaseUrl(String defaultUrl) {
+        String url = corptchaApiBaseUrl == null ? "" : corptchaApiBaseUrl.trim();
+        if (url.isEmpty()) {
+            return defaultUrl;
+        }
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            return defaultUrl;
+        }
+        while (url.endsWith("/")) {
+            url = url.substring(0, url.length() - 1);
+        }
+        return url.isEmpty() ? defaultUrl : url;
+    }
+
+    /** SDK 脚本地址可留空走官方国内 CDN；配置时拒绝非 http/https 地址。 */
+    public String getValidatedCorptchaWidgetScriptUrl(String defaultUrl) {
+        String url = corptchaWidgetScriptUrl == null ? "" : corptchaWidgetScriptUrl.trim();
         return (url.startsWith("https://") || url.startsWith("http://")) ? url : defaultUrl;
     }
 

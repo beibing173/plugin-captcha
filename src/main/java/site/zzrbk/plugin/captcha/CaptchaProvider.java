@@ -1,12 +1,16 @@
 package site.zzrbk.plugin.captcha;
 
 public enum CaptchaProvider {
+    CORPTCHA,
     CAP,
     CLOUDFLARE,
     GEETEST,
     LOCAL;
 
     public static CaptchaProvider from(String name) {
+        if ("corptcha".equalsIgnoreCase(name)) {
+            return CORPTCHA;
+        }
         if ("cap".equalsIgnoreCase(name)) {
             return CAP;
         }

@@ -44,7 +44,7 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
     public static final String DIAGNOSTIC_KEY = "pluginCaptcha.failureReason";
 
     /** 当前插件版本，随发布同步更新；下发到登录页用于识别「服务端新、前端旧」的版本错配。 */
-    public static final String PLUGIN_VERSION = "1.2.0";
+    public static final String PLUGIN_VERSION = "1.3.0";
 
     /**
      * 极验凭证被重复提交时由 GeetestVerifier 置位：要求前端强制重置验证组件，
@@ -226,7 +226,10 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
 
         ServerHttpResponse response = exchange.getResponse();
         response.getHeaders().setContentType(MediaType.IMAGE_PNG);
-        response.getHeaders().set("Cache-Control", "no-store, no-cache, must-revalidate");
+        // 图片响应同时下发一次性 captcha_token Cookie，被 CDN 缓存会造成多人共用同一 token
+        response.getHeaders().set("Cache-Control",
+                "no-store, no-cache, must-revalidate, max-age=0, s-maxage=0");
+        response.getHeaders().set("CDN-Cache-Control", "no-store");
         response.getHeaders().set("Pragma", "no-cache");
         response.getHeaders().set("Expires", "0");
 
@@ -333,8 +336,11 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
     }
 
     private static String insertBeforeBody(String html, String injection) {
-        if (html.contains("</body>")) {
-            return html.replace("</body>", injection + "\n</body>");
+        // 用 lastIndexOf 只替换真正的收尾标签；String.replace 会替换正文里所有同名字符串，
+        // 在多处出现 </body> 文本时会把脚本注入到错误位置甚至注入多次。
+        int idx = html.lastIndexOf("</body>");
+        if (idx >= 0) {
+            return html.substring(0, idx) + injection + "\n" + html.substring(idx);
         }
         return html + injection;
     }
@@ -360,16 +366,42 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
             config.put("capApiEndpoint", setting.getValidatedCapApiEndpoint());
             config.put("capWidgetScriptUrl", setting.getValidatedCapWidgetScriptUrl(
                     CapVerifier.DEFAULT_WIDGET_SCRIPT));
+            // Corptcha 只下发公开的 Site ID、服务地址、SDK 地址与场景标识；Secret 永远留在服务端
+            config.put("corptchaSiteKey", setting.getTrimmedCorptchaSiteKey());
+            config.put("corptchaApiBaseUrl",
+                    setting.getValidatedCorptchaApiBaseUrl(CorptchaVerifier.DEFAULT_API_BASE));
+            config.put("corptchaWidgetScriptUrl",
+                    setting.getValidatedCorptchaWidgetScriptUrl(
+                            CorptchaVerifier.DEFAULT_WIDGET_SCRIPT));
+            // 与服务端 verify 使用同一份路径映射，避免 TOKEN_PURPOSE_MISMATCH
+            config.put("corptchaPurpose",
+                    CorptchaVerifier.purposeFor(exchange.getRequest().getURI().getPath()));
             config.put("captchaImageUrl", "/captcha_image");
             config.put("localCaptchaLength", setting.getValidatedLocalCaptchaLength());
             config.put("allowSkip", setting.isAllowSkip());
             config.put("skipAfterFailures", setting.getValidatedSkipAfterFailures());
             config.put("skipEligible", setting.isAllowSkip()
                     && skipManager.hasValidTicket(exchange));
-            return OBJECT_MAPPER.writeValueAsString(config);
+            return safeInlineJson(OBJECT_MAPPER.writeValueAsString(config));
         } catch (JsonProcessingException e) {
             return "{}";
         }
+    }
+
+    /**
+     * 配置会被直接拼进 HTML 的 {@code <script>} 内联块。管理员在密钥框里误粘的
+     * {@code </script>}、HTML 片段若不做转义，会提前闭合脚本标签并注入任意脚本。
+     * 按 JSON 标准转义成 Unicode 转义序列，浏览器解析后仍是原始字符串，不影响任何配置值。
+     */
+    static String safeInlineJson(String json) {
+        // 注意：源码（含注释）里不能直接写反斜杠加 u 开头的序列，javac 会在词法阶段
+        // 把它当成 Unicode 转义处理，因此用拼接方式生成反斜杠前缀。
+        String u = "\\" + "u";
+        return json.replace("<", u + "003c")
+                .replace(">", u + "003e")
+                .replace("&", u + "0026")
+                .replace(String.valueOf((char) 0x2028), u + "2028")
+                .replace(String.valueOf((char) 0x2029), u + "2029");
     }
 
     private String getCaptchaJs() {
@@ -398,7 +430,9 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
         // 本地验证码 token 是一次性的：验证失败时已被消费，必须清掉 Cookie，
         // 让前端重新请求 /captcha_image 领取新 token。否则用户拿旧 token 反复提交会一直失败。
         skipManager.clearConsumedToken(exchange);
-        String target = "/registration".equals(pagePath) ? "/registration" : "/login";
+        // 回到用户实际提交时所在的页面；此前 /register、/signup 失败会错误地跳到 /login
+        String target = !"/login".equals(pagePath) && isCaptchaPage(pagePath)
+                ? pagePath : "/login";
         String location = target + "?captcha_error=1&captcha_fails=" + fails;
         if (ticketIssued) {
             location += "&captcha_skip=1";
@@ -417,6 +451,7 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
         // 一旦被缓存，后续访客会看到别人的错误提示，甚至拿到错配的重定向。
         response.getHeaders().set("Cache-Control",
                 "no-store, no-cache, must-revalidate, max-age=0, s-maxage=0");
+        response.getHeaders().set("CDN-Cache-Control", "no-store");
         response.getHeaders().set("Pragma", "no-cache");
         response.setStatusCode(HttpStatus.FOUND);
         response.getHeaders().setLocation(URI.create(location));

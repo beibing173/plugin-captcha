@@ -1,26 +1,36 @@
 ﻿(function(){
     'use strict';
     // 前端脚本版本：与服务端下发版本一起显示，用来一眼识别 CDN/浏览器缓存了旧登录页
-    var SCRIPT_VERSION='1.2.0';
+    var SCRIPT_VERSION='1.3.0';
     window.__captchaVersion=SCRIPT_VERSION;
     var config=null;
     var params=new URLSearchParams(location.search);
     var skipped=false;
     var geetestCaptcha=null;   // 极验 v4 组件实例，用于失败后 reset
-    var geetestResult=null;    // 本次验证结果：只保存在内存，提交前最后一刻才写入隐藏字段
-    var geetestOkAt=0;         // 本次验证成功时间
-    var GEETEST_MAX_AGE_MS=60000;
-    var GEETEST_FIELDS=['lot_number','captcha_output','pass_token','gen_time'];
-    var submittedLots=[];      // 本页已提交的流水号（不含任何令牌），用于识别被恢复的旧凭证
-    var capToken=null;         // Cap 令牌：只保存在内存，提交前最后一刻才写入 cap-token 字段
-    var capOkAt=0;
-    var CAP_MAX_AGE_MS=540000; // Cap 质询默认 10 分钟，提前 1 分钟主动作废
-    var submittedCapTokens=[]; // 本页已提交令牌的短指纹（不存令牌明文）
+    var corptchaWidget=null;   // Corptcha 组件实例，用于 reset/destroy
     var submittingUntil=0;     // 提交窗口：期间不清字段，避免把正在序列化的表单清空
     var skipFlag=false;
     var loadedScripts={};      // 已加载成功的外链脚本，组件重建时不再重复插入 script 标签
+
+    /**
+     * 第三方一次性凭证统一登记表。
+     * 极验是四个配套字段；Cap / Corptcha 是单个 token。新增服务商只需在这里登记字段与时效，
+     * 提交守卫、残留巡检、组件重置、启动清理全部走同一套逻辑，避免漏改分支造成重复提交。
+     */
+    var TOKEN_SPECS={
+        geetest:{name:'geetest',fields:['lot_number','captcha_output','pass_token','gen_time'],
+            idField:'lot_number',maxAge:60000},
+        cap:{name:'cap',fields:['cap-token'],idField:'cap-token',maxAge:540000},
+        corptcha:{name:'corptcha',fields:['corptcha-token'],idField:'corptcha-token',
+            maxAge:600000}
+    };
+    var tokenValue=null;       // 本次验证结果：geetest 为对象，cap/corptcha 为字符串；只存内存
+    var tokenOkAt=0;           // 本次验证成功时间
+    var submittedIds=[];       // 本页已提交凭证的标识（不含完整令牌），用于识别被恢复的旧凭证
+
     function log(){var a=['[Captcha]'];for(var i=0;i<arguments.length;i++)a.push(arguments[i]);console.log.apply(console,a);}
     function q(name){return params.get(name);}
+    function tokenSpec(){return config?TOKEN_SPECS[config.provider]:null;}
 
     /** 始终定位真正承载账号密码的表单，避免把隐藏字段插到页面上第一个 form。 */
     function activeForm(){
@@ -126,6 +136,8 @@
         log('rendering '+config.provider);
         var fail=function(msg){
             var cur=document.getElementById('captcha-widget');
+            // 页面可能被 SPA 重建，容器已不存在时不能解引用 dataset
+            if(!cur){log('render failed but widget gone',msg);return;}
             delete cur.dataset.rendering;
             resetWidget(cur,msg);
         };
@@ -151,11 +163,10 @@
                             if(!v||!v.lot_number||!v.captcha_output||!v.pass_token||!v.gen_time){
                                 log('geetest SUCCESS but getValidate incomplete');return;
                             }
-                            // 关键：凭证只留在内存里。过早写进 DOM 会被页面其它脚本改写、
-                            // 或在用户犹豫/重复点击时被复用，导致极验返回 pass_token error。
-                            clearHidden();
-                            geetestResult=v;
-                            geetestOkAt=Date.now();
+                            // 凭证只留在内存里。过早写进 DOM 会被页面其它脚本改写、
+                            // 或在用户犹豫/重复点击时被复用。
+                            clearHidden(true);
+                            acceptToken(v);
                             log('geetest SUCCESS','lot='+v.lot_number.length,'out='+v.captcha_output.length,
                                 'pass='+v.pass_token.length,'gen='+v.gen_time);
                         });
@@ -176,6 +187,23 @@
                     fail('Cap 验证组件脚本加载失败（jsDelivr 国内可能被拦截，'
                         +'可在插件设置里改成自托管地址），点击重试');
                 });
+        }else if(config.provider==='corptcha'){
+            if(!config.corptchaSiteKey){
+                fail('Corptcha 站点 ID 未配置：请在插件设置里填写控制台的 Site ID（cpt_ 开头）');return;
+            }
+            loadScript(config.corptchaWidgetScriptUrl
+                ||'https://res.25y.cn/corptcha/corptcha.iife.js',function(){
+                    w=document.getElementById('captcha-widget');if(!w)return;
+                    if(!window.Corptcha||!window.Corptcha.render){
+                        fail('Corptcha SDK 已加载但初始化接口缺失，点击重试');return;
+                    }
+                    renderCorptchaWidget(w);
+                    delete w.dataset.loading;delete w.dataset.rendering;
+                    log('corptcha widget rendered');
+                },function(){
+                    fail('Corptcha 验证组件脚本加载失败（网络或 CSP 拦截，'
+                        +'可在插件设置里改成自托管地址），点击重试');
+                });
         }else if(config.provider==='cloudflare'&&config.cloudflareSiteKey){
             loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',function(){
                 w=document.getElementById('captcha-widget');if(!w||!window.turnstile){
@@ -190,6 +218,10 @@
             fail('验证配置不完整，请在插件设置里检查服务商与密钥');
         }
     }
+    /** 验证成功：凭证只进内存，绝不提前落到 DOM 隐藏字段。 */
+    function acceptToken(value){
+        tokenValue=value;tokenOkAt=Date.now();
+    }
     /** Cap 组件：<cap-widget> 求解 PoW 后给一次性令牌，只在内存里保存。 */
     function renderCapWidget(w){
         w.innerHTML='';
@@ -202,11 +234,49 @@
             if(!t){log('cap SOLVE without token');return;}
             // 组件会自动往 form 注入 cap-token；插件改为只在内存保留令牌，
             // 提交前最后一刻再写入，避免登录失败后旧令牌被恢复并重复提交。
-            clearHidden();
-            capToken=t;capOkAt=Date.now();
+            clearHidden(true);
+            acceptToken(t);
             log('cap SOLVE','len='+t.length);
         });
         w.appendChild(el);
+    }
+    /** Corptcha 组件：官方 SDK 渲染后 onSuccess 返回一次性 token。 */
+    function renderCorptchaWidget(w){
+        w.innerHTML='';
+        var el=document.createElement('div');el.id='corptcha-widget';
+        el.style.cssText='min-height:60px;max-width:400px;';
+        w.appendChild(el);
+        try{
+            corptchaWidget=window.Corptcha.render(el,{
+                apiBaseUrl:config.corptchaApiBaseUrl||'https://cpt-api.25y.cn',
+                siteKey:config.corptchaSiteKey,
+                purpose:config.corptchaPurpose||'login',
+                language:'zh-CN',
+                appearance:'normal',
+                theme:{mode:'auto'},
+                autoExecute:false,
+                onSuccess:function(t){
+                    if(!t){log('corptcha SUCCESS without token');return;}
+                    clearHidden(true);
+                    acceptToken(t);
+                    log('corptcha SUCCESS','len='+t.length);
+                },
+                onError:function(e){
+                    log('corptcha ERROR',e&&e.errorCode,e&&e.message);
+                    showNotice('Corptcha 验证失败：'+(e&&e.message?e.message:'请重试'));
+                },
+                onExpired:function(){
+                    // token 过期时必须弃用内存里的旧令牌并重置组件，否则会提交已失效凭证
+                    tokenValue=null;tokenOkAt=0;clearHidden(true);
+                    try{if(corptchaWidget&&corptchaWidget.reset)corptchaWidget.reset();}
+                    catch(err){log('corptcha reset failed',err);}
+                    showToast('验证已失效，请重新完成人机验证');
+                }
+            });
+        }catch(e){
+            log('corptcha render failed',e);
+            resetWidget(w,'Corptcha 验证组件初始化失败，点击重试');
+        }
     }
     function renderLocalCaptcha(w){
         w.innerHTML='';
@@ -239,68 +309,73 @@
         delete w.dataset.loading;delete w.dataset.rendering;
         log('local captcha rendered');
     }
-    /** 外链脚本失败/超时必须解除 loading 状态，否则验证框会永久空白。 */
+    /** 外链脚本失败/超时必须解除 loading 状态并移除失败标签，否则验证框会永久空白。 */
     function loadScript(url,cb,onFail){
         if(loadedScripts[url]==='1'){if(cb)cb();return;}
         var s=document.createElement('script');s.src=url;
         var done=false;
-        var fail=function(){if(done)return;done=true;if(onFail)onFail();};
+        var fail=function(){if(done)return;done=true;if(s.parentNode)s.remove();if(onFail)onFail();};
         s.onload=function(){if(done)return;done=true;loadedScripts[url]='1';if(cb)cb();};
         s.onerror=function(){log('FAILED',url);fail();};
         setTimeout(function(){if(!done){log('TIMEOUT',url);fail();}},15000);
         document.head.appendChild(s);
     }
-    /** 提交前最后一刻才把配套的四个字段写进真正提交的表单，保证同源、同批次、最新。 */
-    function applyGeetestFields(form){
-        if(!geetestResult||!form||form===document.body)return false;
-        GEETEST_FIELDS.forEach(function(k){
+    /** 令牌短指纹，仅用于识别 DOM 里残留的是不是已消费过的那一份，不存明文。 */
+    function tokenFingerprint(t){return t.length+':'+t.slice(0,8)+':'+t.slice(-8);}
+    /** 把字段值变成本页已提交记录的标识：极验用 lot_number，单令牌用短指纹。 */
+    function idOfValue(spec,value){
+        return spec.idField==='lot_number'?value:tokenFingerprint(value);
+    }
+    /** 提交前最后一刻才把配套字段写进真正提交的表单，保证同源、同批次、最新。 */
+    function applyTokenFields(form){
+        var spec=tokenSpec();
+        if(!spec||!tokenValue||!form||form===document.body)return false;
+        spec.fields.forEach(function(k){
             var el=form.querySelector('input[name="'+k+'"]');
             if(!el){
                 el=document.createElement('input');el.type='hidden';el.name=k;
                 el.setAttribute('data-captcha-field','1');form.appendChild(el);
             }
-            // clearHidden() 会禁用极验 SDK 自己注入的字段，写入前必须恢复
+            // clearHidden() 会禁用第三方 SDK 自己注入的字段，写入前必须恢复
             if(el.disabled)el.disabled=false;
-            el.value=geetestResult[k]||'';
+            el.value=(typeof tokenValue==='string')?tokenValue:(tokenValue[k]||'');
         });
-        submittedLots.push(geetestResult.lot_number);
+        var keyField=tokenValue&&typeof tokenValue==='string'
+            ?tokenValue:(tokenValue&&tokenValue[spec.idField]);
+        if(keyField)submittedIds.push(idOfValue(spec,keyField));
         submittingUntil=Date.now()+3000;
         return true;
     }
-    /** 令牌短指纹，仅用于识别 DOM 里残留的是不是已消费过的那一份，不存明文。 */
-    function tokenFingerprint(t){return t.length+':'+t.slice(0,8)+':'+t.slice(-8);}
-    /** 提交前最后一刻把 Cap 令牌写进真正提交的表单。 */
-    function applyCapToken(form){
-        if(!capToken||!form||form===document.body)return false;
-        var el=form.querySelector('input[name="cap-token"]');
-        if(!el){
-            el=document.createElement('input');el.type='hidden';el.name='cap-token';
-            el.setAttribute('data-captcha-field','1');form.appendChild(el);
-        }
-        if(el.disabled)el.disabled=false;
-        el.value=capToken;
-        submittedCapTokens.push(tokenFingerprint(capToken));
-        submittingUntil=Date.now()+3000;
-        return true;
+    /** 提交后立刻作废凭证，杜绝同页重复提交复用同一份令牌。 */
+    function consumeToken(){tokenValue=null;tokenOkAt=0;clearHidden(true);}
+    function tokenStale(){
+        var spec=tokenSpec();
+        return !!spec&&tokenOkAt>0&&(Date.now()-tokenOkAt>spec.maxAge);
     }
-    function consumeCap(){capToken=null;capOkAt=0;clearHidden(true);}
-    function capStale(){return capOkAt>0&&(Date.now()-capOkAt>CAP_MAX_AGE_MS);}
+    /** 提交守卫用的当前凭证状态：缺凭证 / 已过期 / 被恢复的旧凭证 / 可用。 */
+    function tokenStatus(form){
+        var spec=tokenSpec();
+        var stale=tokenStale();
+        var el=form&&form.querySelector
+            ?form.querySelector('input[name="'+spec.idField+'"]'):null;
+        var reused=!!(el&&el.value&&submittedIds.indexOf(idOfValue(spec,el.value))>=0);
+        if(stale)return {ok:false,msg:'验证已失效，请重新完成人机验证'};
+        if(reused)return {ok:false,msg:'验证凭证已使用，请重新完成人机验证'};
+        if(!tokenValue)return {ok:false,msg:'请先通过人机验证'};
+        return {ok:true};
+    }
     function fieldLot(form){
         var el=form&&form.querySelector?form.querySelector('input[name="lot_number"]'):null;
         return el?el.value:'';
     }
-    function alreadySubmitted(lot){return !!lot&&submittedLots.indexOf(lot)>=0;}
-    /** 提交后立刻作废凭证，杜绝同页重复提交复用同一 pass_token。 */
-    function consumeGeetest(){
-        geetestResult=null;geetestOkAt=0;clearHidden(true);
-    }
+    function alreadySubmitted(lot){return !!lot&&submittedIds.indexOf(lot)>=0;}
     function isCaptchaVerified(){
         if(skipped)return true;
         if(!config||!config.enabled)return true;
         var form=activeForm();
         if(!form)return true;
-        if(config.provider==='geetest')return !!geetestResult&&!geetestStale();
-        if(config.provider==='cap')return !!capToken&&!capStale();
+        var spec=tokenSpec();
+        if(spec)return !!tokenValue&&!tokenStale();
         if(config.provider==='cloudflare'){
             var el=form.querySelector('input[name="cf-turnstile-response"]');
             if(el&&el.value)return true;
@@ -332,13 +407,13 @@
     }
     /**
      * 全文档清空残留凭证，不依赖 activeForm() 的动态结果。
-     * 插件自建的隐藏字段直接移除；极验 SDK 自己注入的字段清空并 disabled，
+     * 插件自建的隐藏字段直接移除；第三方 SDK 自己注入的字段清空并 disabled，
      * 这样即使 Halo 用 new FormData(form) 或 fetch 提交，也不会把旧值序列化进去。
      */
     function clearHidden(hard){
         var els=document.querySelectorAll('input[name="lot_number"],input[name="captcha_output"],'
             +'input[name="pass_token"],input[name="gen_time"],input[name="cf-turnstile-response"],'
-            +'input[name="cap-token"]');
+            +'input[name="cap-token"],input[name="corptcha-token"]');
         for(var i=0;i<els.length;i++){
             var el=els[i];
             if(el.getAttribute('data-captcha-field')==='1'){
@@ -348,13 +423,19 @@
             el.value='';
             if(hard)el.disabled=true;
         }
-        geetestResult=null;geetestOkAt=0;
+        tokenValue=null;tokenOkAt=0;
     }
     function resetVerification(){
         clearHidden(true);
-        capToken=null;capOkAt=0;
-        if(config&&config.provider==='cap'){
+        tokenValue=null;tokenOkAt=0;
+        var spec=tokenSpec();
+        if(spec&&(config.provider==='cap'||config.provider==='corptcha')){
             // 移除旧组件，由 tryRender 重新创建，确保拿到全新的质询与令牌
+            if(config.provider==='corptcha'&&corptchaWidget){
+                try{if(corptchaWidget.destroy)corptchaWidget.destroy();}
+                catch(e){log('corptcha destroy failed',e);}
+                corptchaWidget=null;
+            }
             var cw=document.getElementById('captcha-widget');
             if(cw){cw.innerHTML='';delete cw.dataset.loading;
                 delete cw.dataset.rendering;delete cw.dataset.failed;}
@@ -366,11 +447,6 @@
             var w=document.getElementById('captcha-widget');
             try{if(w&&window.turnstile.reset)window.turnstile.reset(w);}catch(e){log('turnstile reset failed',e);}
         }
-    }
-    /** 极验凭证是一次性的，且有时效；放太久必须重新验证。 */
-    function geetestStale(){
-        if(!config||config.provider!=='geetest')return false;
-        return geetestOkAt>0&&(Date.now()-geetestOkAt>GEETEST_MAX_AGE_MS);
     }
     /** 管理员开启应急放行后，达到失败阈值会出现这里的跳过按钮。 */
     function showSkipButton(){
@@ -401,42 +477,22 @@
             var form=e.target;
             if(!form||form.tagName!=='FORM')form=activeForm();
             if(skipped)return;
-            if(config&&config.provider==='geetest'){
-                var stale=geetestStale();
-                var reused=alreadySubmitted(fieldLot(form));
-                if(!geetestResult||stale||reused){
+            var spec=tokenSpec();
+            if(spec){
+                var state=tokenStatus(form);
+                if(!state.ok){
                     e.preventDefault();e.stopPropagation();
                     clearHidden(true);resetVerification();
-                    showToast(stale?'验证已失效，请重新完成人机验证':
-                        (reused?'验证凭证已使用，请重新完成人机验证':'请先通过人机验证'));
+                    showToast(state.msg);
                     return;
                 }
-                if(!applyGeetestFields(form)){
+                if(!applyTokenFields(form)){
                     e.preventDefault();e.stopPropagation();
                     showToast('无法写入验证参数，请刷新页面重试');return;
                 }
                 // 延迟作废：表单序列化在当前任务结束后立即完成，1000ms 后清掉隐藏字段与内存凭证，
-                // 既不影响本次提交，又能阻止同页重复提交复用同一 pass_token。
-                setTimeout(consumeGeetest,1000);
-                return;
-            }
-            if(config&&config.provider==='cap'){
-                var capStaleFlag=capStale();
-                var capField=form&&form.querySelector?form.querySelector('input[name="cap-token"]'):null;
-                var capReused=capField&&capField.value
-                    &&submittedCapTokens.indexOf(tokenFingerprint(capField.value))>=0;
-                if(!capToken||capStaleFlag||capReused){
-                    e.preventDefault();e.stopPropagation();
-                    clearHidden(true);resetVerification();
-                    showToast(capStaleFlag?'验证已失效，请重新完成人机验证':
-                        (capReused?'验证凭证已使用，请重新完成人机验证':'请先通过人机验证'));
-                    return;
-                }
-                if(!applyCapToken(form)){
-                    e.preventDefault();e.stopPropagation();
-                    showToast('无法写入验证参数，请刷新页面重试');return;
-                }
-                setTimeout(consumeCap,1000);
+                // 既不影响本次提交，又能阻止同页重复提交复用同一份令牌。
+                setTimeout(consumeToken,1000);
                 return;
             }
             if(!isCaptchaVerified()){
@@ -449,42 +505,26 @@
     }
     /**
      * SPA 场景下登录失败可能不整页刷新，旧隐藏字段一直留在 DOM 里。
-     * 提交窗口结束后，只要发现已提交过的流水号还残留在表单里就强制清掉。
+     * 提交窗口结束后，只要发现已提交过的凭证还残留在文档里就强制清掉。
      */
     function purgeStaleCredentials(){
         if(!config)return;
         if(Date.now()<submittingUntil)return;
-        if(config.provider==='cap'){
-            if(capToken&&capStale()){
-                log('expiring idle cap token');clearHidden(true);resetVerification();return;
-            }
-            if(submittedCapTokens.length===0)return;
-            var caps=document.querySelectorAll('input[name="cap-token"]');
-            for(var j=0;j<caps.length;j++){
-                if(caps[j].value&&submittedCapTokens.indexOf(tokenFingerprint(caps[j].value))>=0){
-                    log('purging used cap token left in DOM');
-                    clearHidden(true);resetVerification();
-                    showToast('验证凭证已使用，请重新完成人机验证');return;
-                }
-            }
-            return;
+        var spec=tokenSpec();
+        if(!spec)return;
+        // 登录页挂了很久没刷新：内存凭证早已超过时效，主动作废并重置组件
+        if(tokenValue&&tokenStale()){
+            log('expiring idle '+spec.name+' credential');
+            clearHidden(true);resetVerification();return;
         }
-        if(config.provider!=='geetest')return;
-        // 登录页挂了很久没刷新：内存凭证早已超过 60 秒时效，主动作废并重置组件
-        if(geetestResult&&geetestStale()){
-            log('expiring idle geetest credential');
-            clearHidden(true);resetVerification();
-            return;
-        }
-        if(submittedLots.length===0)return;
-        // 全文档扫描：极验 SDK 可能把隐藏字段注入到 form 之外，只查 form 会漏
-        var lots=document.querySelectorAll('input[name="lot_number"]');
-        for(var i=0;i<lots.length;i++){
-            if(alreadySubmitted(lots[i].value)){
-                log('purging used geetest credential left in DOM');
+        if(submittedIds.length===0)return;
+        // 全文档扫描：SDK 可能把隐藏字段注入到 form 之外，只查 form 会漏
+        var els=document.querySelectorAll('input[name="'+spec.idField+'"]');
+        for(var i=0;i<els.length;i++){
+            if(els[i].value&&submittedIds.indexOf(idOfValue(spec,els[i].value))>=0){
+                log('purging used '+spec.name+' credential left in DOM');
                 clearHidden(true);resetVerification();
-                showToast('验证凭证已使用，请重新完成人机验证');
-                return;
+                showToast('验证凭证已使用，请重新完成人机验证');return;
             }
         }
     }
@@ -582,10 +622,10 @@
         if(e.persisted){clearHidden(true);resetVerification();}
     });
     function boot(){
-        // 每次登录页加载都是一次新的登录尝试。极验 pass_token 一次性，
-        // 必须无条件清掉浏览器表单恢复 / 极验 SDK 残留的旧凭证并重置组件：
+        // 每次登录页加载都是一次新的登录尝试。第三方令牌都是一次性的，
+        // 必须无条件清掉浏览器表单恢复 / SDK 残留的旧凭证并重置组件：
         // 上一次登录没成功（密码错、CSRF、会话过期）时 Halo 会跳回 /login，
-        // 但不会带 captcha_error，旧隐藏字段就会在 13 秒后被再次提交。
+        // 但不会带 captcha_error，旧隐藏字段就会在十几秒后被再次提交。
         clearHidden(true);resetVerification();
         tryRender();bindFormGuard();showSkipButton();
         setTimeout(handleErrorRedirect,350);

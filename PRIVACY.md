@@ -1,7 +1,42 @@
 # 第三方验证与数据处理说明
 
-本插件默认使用本地图形验证码。只有站点管理员主动选择 Cap、Geetest 或 Cloudflare
-Turnstile 时，登录和注册页面才会加载对应服务商脚本并调用其服务端校验接口。
+本插件默认使用本地图形验证码。只有站点管理员主动选择 Corptcha、Cap、Geetest 或
+Cloudflare Turnstile 时，登录和注册页面才会加载对应服务商脚本并调用其服务端校验接口。
+
+## Corptcha（corptcha.com）
+
+### 数据类别
+
+- 配置数据：Site ID（前端公开）、Secret（仅服务端使用）、验证服务地址与 SDK 脚本地址。
+- 单次验证数据：`corptcha-token` 一次性令牌，以及场景标识 `purpose`（登录为
+  `login`、注册为 `register`）。
+- 服务商 SDK 在签发挑战前会采集鼠标、键盘、滚动、指针运动学与加载耗时等行为信号，
+  并结合 IP/ASN 信誉、设备一致性做风险评分；这些数据由 Corptcha 云端（国内节点）
+  处理，详见 [Corptcha 官网](https://corptcha.com/zh) 与
+  [隐私政策](https://corptcha.com/privacy.html)。Corptcha 为闭源商业服务，不提供源码或自建方案。
+
+### 处理流程
+
+1. 浏览器从 `res.25y.cn` 加载官方 SDK，并从管理员配置的验证服务地址
+   （默认 `cpt-api.25y.cn`）获取挑战。
+2. 用户完成验证后 SDK 回调返回一次性 token，令牌随登录或注册表单提交给 Halo。
+3. 插件以 `Authorization: Bearer <Secret>` 把 `token / purpose / siteKey` 通过 HTTPS
+   POST 到 `<验证服务地址>/v1/verify`。
+4. 插件只在 HTTP 200 且 `success === true` 时继续认证请求，不信任前端任何布尔值。
+
+### 日志与保留
+
+- 插件不记录 token、Secret 或完整服务商响应；重复提交检测只在内存中保存令牌的
+  SHA-256 指纹（最长 10 分钟窗口）。
+- 插件只记录服务调用异常、响应解析异常与不含令牌的结果日志。
+- 插件不把令牌写入数据库或文件；请求结束后不再由插件持有。
+- Site ID 与 Secret 作为 Halo 插件设置保留，直到管理员修改、清空或卸载插件。
+- 验证数据由 Corptcha 云端存储与处理，其保留期限由服务商条款决定。
+
+### 停用方式
+
+在插件设置中关闭「启用人机验证」或切换到其他服务商。彻底停用时，还应在
+[Corptcha 控制台](https://dash.corptcha.com) 停用或删除站点，并轮换密钥。
 
 ## Cap（trycap.dev）
 

@@ -255,6 +255,121 @@ class CaptchaWebFilterTest {
             .isEqualTo("no-cache");
     }
 
+    @Test
+    void corptchaConfigIsPublishedWithoutSecretAndMatchesPurpose() {
+        ReactiveSettingFetcher settingFetcher = mock(ReactiveSettingFetcher.class);
+        CaptchaSetting setting = localSetting(6);
+        setting.setProvider("corptcha");
+        setting.setCorptchaSiteKey("  cpt_test_site_key  ");
+        setting.setCorptchaSecret("cpt-secret-must-never-reach-browser");
+        setting.setCorptchaWidgetScriptUrl("https://cdn.example.com/corptcha.iife.js");
+        when(settingFetcher.fetch(eq(CaptchaSetting.GROUP), eq(CaptchaSetting.class)))
+            .thenReturn(Mono.just(setting));
+        CaptchaWebFilter filter = new CaptchaWebFilter(
+            settingFetcher, List.of(), mock(CaptchaCodeStore.class));
+        WebFilterChain chain = e -> {
+            e.getResponse().getHeaders().setContentType(MediaType.TEXT_HTML);
+            return e.getResponse().writeWith(Mono.just(
+                e.getResponse().bufferFactory().wrap(
+                    "<html><body><form><input type=\"password\"></form></body></html>"
+                        .getBytes())));
+        };
+
+        MockServerWebExchange login = MockServerWebExchange.from(
+            MockServerHttpRequest.get("/login").build());
+        StepVerifier.create(filter.filter(login, chain)).verifyComplete();
+        String loginBody = login.getResponse().getBodyAsString().block();
+        assertThat(loginBody)
+            .contains("\"provider\":\"corptcha\"")
+            .contains("\"corptchaSiteKey\":\"cpt_test_site_key\"")
+            .contains("\"corptchaApiBaseUrl\":\"https://cpt-api.25y.cn\"")
+            .contains("\"corptchaWidgetScriptUrl\":\"https://cdn.example.com/corptcha.iife.js\"")
+            .contains("\"corptchaPurpose\":\"login\"")
+            .doesNotContain("corptchaSecret")
+            .doesNotContain("cpt-secret-must-never-reach-browser");
+
+        MockServerWebExchange registration = MockServerWebExchange.from(
+            MockServerHttpRequest.get("/registration").build());
+        StepVerifier.create(filter.filter(registration, chain)).verifyComplete();
+        assertThat(registration.getResponse().getBodyAsString().block())
+            .contains("\"corptchaPurpose\":\"register\"");
+    }
+
+    @Test
+    void inlineConfigCannotBreakOutOfScriptTag() {
+        assertThat(CaptchaWebFilter.safeInlineJson("{\"a\":\"</script><b>&\"}"))
+            .doesNotContain("</script>")
+            .contains("\\" + "u003c")
+            .contains("\\" + "u0026");
+
+        ReactiveSettingFetcher settingFetcher = mock(ReactiveSettingFetcher.class);
+        CaptchaSetting setting = localSetting(6);
+        setting.setProvider("corptcha");
+        setting.setCorptchaSiteKey("cpt_x</script><script>alert(1)</script>");
+        when(settingFetcher.fetch(eq(CaptchaSetting.GROUP), eq(CaptchaSetting.class)))
+            .thenReturn(Mono.just(setting));
+        CaptchaWebFilter filter = new CaptchaWebFilter(
+            settingFetcher, List.of(), mock(CaptchaCodeStore.class));
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("/login").build());
+        WebFilterChain chain = e -> {
+            e.getResponse().getHeaders().setContentType(MediaType.TEXT_HTML);
+            return e.getResponse().writeWith(Mono.just(
+                e.getResponse().bufferFactory().wrap(
+                    "<html><body><form></form></body></html>".getBytes())));
+        };
+        StepVerifier.create(filter.filter(exchange, chain)).verifyComplete();
+        String body = exchange.getResponse().getBodyAsString().block();
+        assertThat(body).doesNotContain("<script>alert(1)</script>");
+        assertThat(body).contains("\\" + "u003c/script");
+    }
+
+    @Test
+    void injectionIsInsertedOnlyOnceBeforeFinalBodyTag() {
+        ReactiveSettingFetcher settingFetcher = mock(ReactiveSettingFetcher.class);
+        when(settingFetcher.fetch(eq(CaptchaSetting.GROUP), eq(CaptchaSetting.class)))
+            .thenReturn(Mono.just(localSetting(6)));
+        CaptchaWebFilter filter = new CaptchaWebFilter(
+            settingFetcher, List.of(), mock(CaptchaCodeStore.class));
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("/login").build());
+        String html = "<html><body><div data-note=\"</body>\"></div>"
+            + "<form><input type=\"password\"></form></body></html>";
+        WebFilterChain chain = e -> {
+            e.getResponse().getHeaders().setContentType(MediaType.TEXT_HTML);
+            return e.getResponse().writeWith(Mono.just(
+                e.getResponse().bufferFactory().wrap(html.getBytes())));
+        };
+        StepVerifier.create(filter.filter(exchange, chain)).verifyComplete();
+        String body = exchange.getResponse().getBodyAsString().block();
+        // 注入片段本身只出现一次；脚本内部还会引用 window.__captchaConfig，不能用裸字符串计数
+        assertThat(body.split("<script>window.__captchaConfig=", -1)).hasSize(2);
+        assertThat(body.lastIndexOf("window.__captchaConfig"))
+            .isLessThan(body.lastIndexOf("</body>"));
+        assertThat(body).contains("data-note=\"</body>\"");
+    }
+
+    @Test
+    void failureRedirectReturnsToOriginalAuthPageAndIsNotCacheableByCdn() {
+        ReactiveSettingFetcher settingFetcher = mock(ReactiveSettingFetcher.class);
+        when(settingFetcher.fetch(eq(CaptchaSetting.GROUP), eq(CaptchaSetting.class)))
+            .thenReturn(Mono.just(localSetting(6)));
+        CaptchaWebFilter filter = new CaptchaWebFilter(
+            settingFetcher, List.of(new LocalCaptchaVerifier(mock(CaptchaCodeStore.class))),
+            mock(CaptchaCodeStore.class));
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.post("/register")
+                .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .body("captcha_code=WRONG"));
+
+        StepVerifier.create(filter.filter(exchange, e -> Mono.empty())).verifyComplete();
+
+        assertThat(exchange.getResponse().getHeaders().getLocation().toString())
+            .startsWith("/register?captcha_error=1");
+        assertThat(exchange.getResponse().getHeaders().getFirst("CDN-Cache-Control"))
+            .isEqualTo("no-store");
+    }
+
     private static CaptchaSetting localSetting(int length) {
         CaptchaSetting setting = new CaptchaSetting();
         setting.setEnabled(true);
