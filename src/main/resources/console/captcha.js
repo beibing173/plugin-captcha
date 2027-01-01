@@ -1,5 +1,8 @@
 ﻿(function(){
     'use strict';
+    // 前端脚本版本：与服务端下发版本一起显示，用来一眼识别 CDN/浏览器缓存了旧登录页
+    var SCRIPT_VERSION='1.1.7';
+    window.__captchaVersion=SCRIPT_VERSION;
     var config=null;
     var params=new URLSearchParams(location.search);
     var skipped=false;
@@ -76,6 +79,14 @@
         var text=document.createElement('div');text.textContent=reason;
         text.style.cssText='font-family:monospace;';
         box.appendChild(title);box.appendChild(text);
+        var ver=document.createElement('div');
+        ver.style.cssText='margin-top:6px;padding-top:6px;border-top:1px solid #e3c07b;font-size:11px;';
+        var backend=(config&&config.pluginVersion)||'未知';
+        ver.textContent='版本：服务端 '+backend+' / 前端脚本 '+SCRIPT_VERSION;
+        if(backend!=='未知'&&backend!==SCRIPT_VERSION){
+            ver.textContent+='（不一致：CDN 或浏览器缓存了旧登录页，请刷新 CDN 后 Ctrl+F5）';
+        }
+        box.appendChild(ver);
         w.parentElement.insertBefore(box,w);
     }
     function resetWidget(w,msg){

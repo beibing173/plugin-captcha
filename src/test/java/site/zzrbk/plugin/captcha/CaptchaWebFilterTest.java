@@ -148,6 +148,33 @@ class CaptchaWebFilterTest {
         assertThat(skipManager.failures(last)).isZero();
     }
 
+    @Test
+    void loginPageIsNotCacheableAndAdvertisesPluginVersion() {
+        ReactiveSettingFetcher settingFetcher = mock(ReactiveSettingFetcher.class);
+        when(settingFetcher.fetch(eq(CaptchaSetting.GROUP), eq(CaptchaSetting.class)))
+            .thenReturn(Mono.just(localSetting(6)));
+        CaptchaWebFilter filter = new CaptchaWebFilter(
+            settingFetcher, List.of(), mock(CaptchaCodeStore.class));
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("/login").build());
+        WebFilterChain chain = e -> {
+            e.getResponse().getHeaders().setContentType(MediaType.TEXT_HTML);
+            return e.getResponse().writeWith(Mono.just(
+                e.getResponse().bufferFactory().wrap(
+                    "<html><body><form><input type=\"password\"></form></body></html>"
+                        .getBytes())));
+        };
+
+        StepVerifier.create(filter.filter(exchange, chain)).verifyComplete();
+
+        assertThat(exchange.getResponse().getHeaders().getFirst("Cache-Control"))
+            .contains("no-store");
+        String body = exchange.getResponse().getBodyAsString().block();
+        assertThat(body).contains("\"pluginVersion\":\"" + CaptchaWebFilter.PLUGIN_VERSION + "\"");
+        assertThat(body).contains("var SCRIPT_VERSION='" + CaptchaWebFilter.PLUGIN_VERSION + "'");
+        assertThat(body).contains("window.__captchaVersion=SCRIPT_VERSION");
+    }
+
     private static CaptchaSetting localSetting(int length) {
         CaptchaSetting setting = new CaptchaSetting();
         setting.setEnabled(true);

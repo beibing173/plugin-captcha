@@ -43,6 +43,9 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
     /** verifier 把精确失败原因写进 exchange，reject() 回显到登录页，避免必须翻服务器日志。 */
     public static final String DIAGNOSTIC_KEY = "pluginCaptcha.failureReason";
 
+    /** 当前插件版本，随发布同步更新；下发到登录页用于识别「服务端新、前端旧」的版本错配。 */
+    public static final String PLUGIN_VERSION = "1.1.7";
+
     /**
      * 极验凭证被重复提交时由 GeetestVerifier 置位：要求前端强制重置验证组件，
      * 且本次失败不计入连续失败次数（避免用「跳过」掩盖前端状态问题）。
@@ -246,6 +249,12 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
                 + ";</script><script>" + captchaJsInline + "</script>";
 
         ServerHttpResponse originalResponse = exchange.getResponse();
+        // 登录/注册页 HTML 内联着 captcha.js 全文，是动态内容，绝不能被 CDN 缓存。
+        // 否则源站升级后 CDN 仍发放旧脚本，形成「服务端新、前端旧」的版本错配：
+        // 服务端已强制重置，前端却仍提交旧凭证。阿里云 CDN 遵循源站 Cache-Control 时不缓存本页。
+        originalResponse.getHeaders().set("Cache-Control", "no-store, no-cache, must-revalidate");
+        originalResponse.getHeaders().set("Pragma", "no-cache");
+        originalResponse.getHeaders().set("Expires", "0");
         ServerHttpResponse decoratedResponse =
                 new ServerHttpResponseDecorator(originalResponse) {
             @Override
@@ -319,6 +328,7 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
     private String buildConfigJson(ServerWebExchange exchange, CaptchaSetting setting) {
         try {
             Map<String, Object> config = new LinkedHashMap<>();
+            config.put("pluginVersion", PLUGIN_VERSION);
             config.put("provider", setting.getProviderEnum().name().toLowerCase());
             config.put("enabled", setting.getEnabled());
             config.put("geetestId", setting.getGeetestId());
