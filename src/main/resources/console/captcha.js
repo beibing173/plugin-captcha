@@ -7,6 +7,10 @@
     var geetestResult=null;    // 本次验证结果：只保存在内存，提交前最后一刻才写入隐藏字段
     var geetestOkAt=0;         // 本次验证成功时间
     var GEETEST_MAX_AGE_MS=60000;
+    var GEETEST_FIELDS=['lot_number','captcha_output','pass_token','gen_time'];
+    var submittedLots=[];      // 本页已提交的流水号（不含任何令牌），用于识别被恢复的旧凭证
+    var submittingUntil=0;     // 提交窗口：期间不清字段，避免把正在序列化的表单清空
+    var skipFlag=false;
     function log(){var a=['[Captcha]'];for(var i=0;i<arguments.length;i++)a.push(arguments[i]);console.log.apply(console,a);}
     function q(name){return params.get(name);}
 
@@ -197,20 +201,30 @@
         document.head.appendChild(s);
     }
     /** 提交前最后一刻才把配套的四个字段写进真正提交的表单，保证同源、同批次、最新。 */
-    function applyGeetestFields(){
-        if(!geetestResult)return false;
-        var form=activeForm();
-        if(!form||form===document.body)return false;
-        ['lot_number','captcha_output','pass_token','gen_time'].forEach(function(k){
+    function applyGeetestFields(form){
+        if(!geetestResult||!form||form===document.body)return false;
+        GEETEST_FIELDS.forEach(function(k){
             var el=form.querySelector('input[name="'+k+'"]');
-            if(!el){el=document.createElement('input');el.type='hidden';el.name=k;form.appendChild(el);}
+            if(!el){
+                el=document.createElement('input');el.type='hidden';el.name=k;
+                el.setAttribute('data-captcha-field','1');form.appendChild(el);
+            }
+            // clearHidden() 会禁用极验 SDK 自己注入的字段，写入前必须恢复
+            if(el.disabled)el.disabled=false;
             el.value=geetestResult[k]||'';
         });
+        submittedLots.push(geetestResult.lot_number);
+        submittingUntil=Date.now()+3000;
         return true;
     }
+    function fieldLot(form){
+        var el=form&&form.querySelector?form.querySelector('input[name="lot_number"]'):null;
+        return el?el.value:'';
+    }
+    function alreadySubmitted(lot){return !!lot&&submittedLots.indexOf(lot)>=0;}
     /** 提交后立刻作废凭证，杜绝同页重复提交复用同一 pass_token。 */
     function consumeGeetest(){
-        geetestResult=null;geetestOkAt=0;clearHidden();
+        geetestResult=null;geetestOkAt=0;clearHidden(true);
     }
     function isCaptchaVerified(){
         if(skipped)return true;
@@ -247,15 +261,27 @@
         setTimeout(function(){toast.style.opacity='0';toast.style.transition='opacity .3s ease';
             setTimeout(function(){if(toast.parentNode)toast.remove();},300);},2500);
     }
-    /** 全文档清空残留凭证，不依赖 activeForm() 的动态结果，避免旧 form 里留下旧值。 */
-    function clearHidden(){
+    /**
+     * 全文档清空残留凭证，不依赖 activeForm() 的动态结果。
+     * 插件自建的隐藏字段直接移除；极验 SDK 自己注入的字段清空并 disabled，
+     * 这样即使 Halo 用 new FormData(form) 或 fetch 提交，也不会把旧值序列化进去。
+     */
+    function clearHidden(hard){
         var els=document.querySelectorAll('input[name="lot_number"],input[name="captcha_output"],'
             +'input[name="pass_token"],input[name="gen_time"],input[name="cf-turnstile-response"]');
-        for(var i=0;i<els.length;i++)els[i].value='';
+        for(var i=0;i<els.length;i++){
+            var el=els[i];
+            if(el.getAttribute('data-captcha-field')==='1'){
+                if(hard)el.remove();else el.value='';
+                continue;
+            }
+            el.value='';
+            if(hard)el.disabled=true;
+        }
         geetestResult=null;geetestOkAt=0;
     }
     function resetVerification(){
-        clearHidden();
+        clearHidden(true);
         if(config&&config.provider==='geetest'&&geetestCaptcha){
             try{if(geetestCaptcha.reset)geetestCaptcha.reset();}catch(e){log('geetest reset failed',e);}
         }
@@ -272,7 +298,7 @@
     /** 管理员开启应急放行后，达到失败阈值会出现这里的跳过按钮。 */
     function showSkipButton(){
         if(!config||!config.enabled||!config.allowSkip||skipped)return;
-        if(!(config.skipEligible||q('captcha_skip')==='1'))return;
+        if(!(config.skipEligible||skipFlag||q('captcha_skip')==='1'))return;
         var w=document.getElementById('captcha-widget');if(!w)return;
         if(document.getElementById('captcha-skip-btn'))return;
         var btn=document.createElement('button');
@@ -287,24 +313,28 @@
         };
         w.appendChild(btn);
     }
+    /**
+     * 绑在 document 的捕获阶段：Halo 登录页是前端框架渲染的，表单可能被重建，
+     * 绑在具体 form 上会失效。用 e.target 拿真正提交的表单。
+     */
     function bindFormGuard(){
-        var form=activeForm();
-        if(!form||form===document.body)return;
-        if(form.dataset.captchaGuarded==='1')return;
-        form.dataset.captchaGuarded='1';
-        form.addEventListener('submit',function(e){
+        if(document.documentElement.dataset.captchaGuarded==='1')return;
+        document.documentElement.dataset.captchaGuarded='1';
+        document.addEventListener('submit',function(e){
+            var form=e.target;
+            if(!form||form.tagName!=='FORM')form=activeForm();
             if(skipped)return;
             if(config&&config.provider==='geetest'){
-                if(!geetestResult){
+                var stale=geetestStale();
+                var reused=alreadySubmitted(fieldLot(form));
+                if(!geetestResult||stale||reused){
                     e.preventDefault();e.stopPropagation();
-                    showToast('请先通过人机验证');return;
+                    clearHidden(true);resetVerification();
+                    showToast(stale?'验证已失效，请重新完成人机验证':
+                        (reused?'验证凭证已使用，请重新完成人机验证':'请先通过人机验证'));
+                    return;
                 }
-                if(geetestStale()){
-                    e.preventDefault();e.stopPropagation();
-                    resetVerification();
-                    showToast('验证已失效，请重新完成人机验证');return;
-                }
-                if(!applyGeetestFields()){
+                if(!applyGeetestFields(form)){
                     e.preventDefault();e.stopPropagation();
                     showToast('无法写入验证参数，请刷新页面重试');return;
                 }
@@ -321,11 +351,39 @@
         },true);
         log('form guard bound');
     }
+    /**
+     * SPA 场景下登录失败可能不整页刷新，旧隐藏字段一直留在 DOM 里。
+     * 提交窗口结束后，只要发现已提交过的流水号还残留在表单里就强制清掉。
+     */
+    function purgeStaleCredentials(){
+        if(!config||config.provider!=='geetest'||submittedLots.length===0)return;
+        if(Date.now()<submittingUntil)return;
+        var forms=document.querySelectorAll('form');
+        for(var i=0;i<forms.length;i++){
+            if(alreadySubmitted(fieldLot(forms[i]))){
+                log('purging used geetest credential left in DOM');
+                clearHidden(true);resetVerification();
+                showToast('验证凭证已使用，请重新完成人机验证');
+                return;
+            }
+        }
+    }
+    /** 清掉插件自己的查询参数，避免用户刷新页面时反复弹出上一次的错误提示。 */
+    function cleanUrlParams(){
+        try{
+            var u=new URL(location.href);
+            ['captcha_error','captcha_fails','captcha_skip','captcha_reason','captcha_reset']
+                .forEach(function(k){u.searchParams.delete(k);});
+            history.replaceState(null,'',u.pathname+u.search+u.hash);
+        }catch(e){log('clean url failed',e);}
+    }
     /** 验证失败重定向回来：按服务商给出准确原因，并重置一次性凭证。 */
     function handleErrorRedirect(){
         if(q('captcha_error')!=='1')return;
         var fails=q('captcha_fails')||'';
         var reason=q('captcha_reason')||'';
+        var forceReset=q('captcha_reset')==='1';
+        if(q('captcha_skip')==='1'||(config&&config.skipEligible))skipFlag=true;
         var head='人机验证未通过'+(fails?'（连续失败 '+fails+' 次）':'');
         var local=!config||config.provider==='local';
         var msg;
@@ -335,9 +393,11 @@
         if(config&&config.allowSkip&&config.skipAfterFailures){
             msg+=' 连续失败 '+config.skipAfterFailures+' 次后可使用「跳过人机验证」。';
         }
-        if(!local)resetVerification();
+        // 服务端检测到重复凭证时，不管服务商都强制重置组件与残留字段
+        if(!local||forceReset)resetVerification();
         showNotice(msg);
         if(reason)showDiagnostic(reason);
+        cleanUrlParams();
         setTimeout(function(){
             // 只有本地图形验证码需要刷新图片；第三方组件内部也有 img，绝不能误改
             if(local){
@@ -353,10 +413,19 @@
     }
     if(window.__captchaConfig){config=window.__captchaConfig;log('cfg',JSON.stringify(config));}
     else{log('FATAL:no cfg');return;}
-    setInterval(function(){tryRender();showSkipButton();},600);
-    new MutationObserver(function(){tryRender();showSkipButton();})
+    setInterval(function(){tryRender();bindFormGuard();purgeStaleCredentials();showSkipButton();},600);
+    new MutationObserver(function(){tryRender();bindFormGuard();showSkipButton();})
         .observe(document.documentElement,{childList:true,subtree:true});
+    // 从 bfcache 恢复（浏览器前进/后退）时同样要作废旧凭证
+    window.addEventListener('pageshow',function(e){
+        if(e.persisted){clearHidden(true);resetVerification();}
+    });
     function boot(){
+        // 每次登录页加载都是一次新的登录尝试。极验 pass_token 一次性，
+        // 必须无条件清掉浏览器表单恢复 / 极验 SDK 残留的旧凭证并重置组件：
+        // 上一次登录没成功（密码错、CSRF、会话过期）时 Halo 会跳回 /login，
+        // 但不会带 captcha_error，旧隐藏字段就会在 13 秒后被再次提交。
+        clearHidden(true);resetVerification();
         tryRender();bindFormGuard();showSkipButton();
         setTimeout(handleErrorRedirect,350);
     }

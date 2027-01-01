@@ -43,6 +43,12 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
     /** verifier 把精确失败原因写进 exchange，reject() 回显到登录页，避免必须翻服务器日志。 */
     public static final String DIAGNOSTIC_KEY = "pluginCaptcha.failureReason";
 
+    /**
+     * 极验凭证被重复提交时由 GeetestVerifier 置位：要求前端强制重置验证组件，
+     * 且本次失败不计入连续失败次数（避免用「跳过」掩盖前端状态问题）。
+     */
+    public static final String FORCE_RESET_KEY = "pluginCaptcha.forceReset";
+
     private final ReactiveSettingFetcher settingFetcher;
     private final List<CaptchaVerifier> verifiers;
     private final CaptchaCodeStore codeStore;
@@ -120,6 +126,15 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
                                         skipManager.clearFailures(exchange);
                                         skipManager.clearTicket(exchange);
                                         return chain.filter(exchange);
+                                    }
+                                    if (Boolean.TRUE.equals(
+                                            exchange.getAttributes().get(FORCE_RESET_KEY))) {
+                                        // 重复提交是可自愈的前端状态问题，不计入连续失败、不签发跳过凭证，
+                                        // 只把强制重置标记送回登录页，让用户重新完成一次验证。
+                                        log.warn("Captcha duplicate geetest credential on {} - "
+                                                + "force reset without counting a failure", path);
+                                        return reject(exchange, path,
+                                                skipManager.failures(exchange), false);
                                     }
                                     int fails = skipManager.recordFailure(exchange);
                                     boolean ticketIssued = setting.isAllowSkip()
@@ -350,6 +365,9 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
         String location = target + "?captcha_error=1&captcha_fails=" + fails;
         if (ticketIssued) {
             location += "&captcha_skip=1";
+        }
+        if (Boolean.TRUE.equals(exchange.getAttributes().get(FORCE_RESET_KEY))) {
+            location += "&captcha_reset=1";
         }
         Object reason = exchange.getAttributes().get(DIAGNOSTIC_KEY);
         if (reason instanceof String text && !text.isBlank()) {

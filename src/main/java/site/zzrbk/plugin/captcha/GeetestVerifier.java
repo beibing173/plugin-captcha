@@ -99,9 +99,12 @@ public class GeetestVerifier implements CaptchaVerifier {
             if (firstSeen != null) {
                 long ageSec = (now - firstSeen) / 1000;
                 log.warn("Geetest: duplicate lot_number submitted (first seen {}s ago) "
-                        + "- pass_token is single-use, this request cannot succeed", ageSec);
-                diagnostic(exchange, "同一份极验凭证被重复提交（距上次 " + ageSec
-                        + " 秒）；极验 pass_token 一次性，重复提交必然失败。请刷新登录页重新完成验证");
+                        + "- pass_token is single-use, forcing front-end verification reset", ageSec);
+                // 13 秒级别的重复提交不是双击，而是上一次登录没成功后页面回到登录页，
+                // 旧凭证残留在表单里被再次提交（浏览器表单恢复 / 极验 SDK 自带隐藏字段 / 表单重建）。
+                // 仅报错会让失败次数累积到「跳过」阈值，等于用应急放行掩盖问题，因此下发强制重置标记。
+                diagnostic(exchange, duplicateDiagnostic(ageSec));
+                exchange.getAttributes().put(CaptchaWebFilter.FORCE_RESET_KEY, Boolean.TRUE);
                 return Mono.just(false);
             }
             // 只记录长度与时间戳，绝不记录任何令牌明文，便于判断是否字段被截断/错配
@@ -155,6 +158,13 @@ public class GeetestVerifier implements CaptchaVerifier {
             diagnostic(exchange, "登录表单数据为空，插件无法读取极验参数");
             return false;
         }));
+    }
+
+    /** 重复提交时给管理员看的诊断文案，独立出来便于回归测试。 */
+    static String duplicateDiagnostic(long ageSec) {
+        return "同一份极验凭证被重复提交（距上次 " + ageSec
+                + " 秒）；极验 pass_token 一次性，重复提交必然失败。常见于登录失败后未重新验证就再次点击登录，"
+                + "或浏览器恢复了旧表单值。插件已强制重置验证，请重新完成人机验证后再登录";
     }
 
     /**

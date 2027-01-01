@@ -7,6 +7,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpCookie;
@@ -93,6 +94,58 @@ class CaptchaWebFilterTest {
             .contains("\"localCaptchaLength\":6")
             .contains("input.maxLength=codeLength")
             .contains("input.minLength=codeLength");
+    }
+
+    @Test
+    void duplicateCredentialForcesResetWithoutCountingFailureOrIssuingTicket() {
+        ReactiveSettingFetcher settingFetcher = mock(ReactiveSettingFetcher.class);
+        CaptchaSetting setting = localSetting(6);
+        setting.setProvider("geetest");
+        setting.setAllowSkip(true);
+        setting.setSkipAfterFailures(3);
+        when(settingFetcher.fetch(eq(CaptchaSetting.GROUP), eq(CaptchaSetting.class)))
+            .thenReturn(Mono.just(setting));
+
+        CaptchaSkipManager skipManager = new CaptchaSkipManager();
+        CaptchaVerifier verifier = new CaptchaVerifier() {
+            @Override
+            public boolean supports(CaptchaProvider provider) {
+                return provider == CaptchaProvider.GEETEST;
+            }
+
+            @Override
+            public Mono<Boolean> verify(
+                org.springframework.web.server.ServerWebExchange ex, CaptchaSetting s) {
+                ex.getAttributes().put(CaptchaWebFilter.FORCE_RESET_KEY, Boolean.TRUE);
+                ex.getAttributes().put(CaptchaWebFilter.DIAGNOSTIC_KEY,
+                    GeetestVerifier.duplicateDiagnostic(13));
+                return Mono.just(false);
+            }
+        };
+        CaptchaWebFilter filter = new CaptchaWebFilter(
+            settingFetcher, List.of(verifier), mock(CaptchaCodeStore.class), skipManager);
+        AtomicBoolean authenticationReached = new AtomicBoolean();
+        WebFilterChain chain = e -> {
+            authenticationReached.set(true);
+            return e.getResponse().setComplete();
+        };
+
+        MockServerWebExchange last = null;
+        for (int i = 0; i < 3; i++) {
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/login")
+                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                    .body("lot_number=duplicate-lot"));
+            StepVerifier.create(filter.filter(exchange, chain)).verifyComplete();
+            String location = exchange.getResponse().getHeaders().getLocation().toString();
+            assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.FOUND);
+            assertThat(location).contains("captcha_reset=1").contains("captcha_reason=")
+                .doesNotContain("captcha_skip=1");
+            last = exchange;
+        }
+        assertThat(authenticationReached).isFalse();
+        // 重复提交是可自愈的前端状态问题，不能累积到跳过阈值
+        assertThat(skipManager.failures(last)).isZero();
     }
 
     private static CaptchaSetting localSetting(int length) {

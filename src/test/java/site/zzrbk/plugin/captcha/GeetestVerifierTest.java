@@ -2,10 +2,15 @@ package site.zzrbk.plugin.captcha;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.lang.reflect.Field;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.http.MediaType;
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
+import org.springframework.mock.web.server.MockServerWebExchange;
 
 @ExtendWith(OutputCaptureExtension.class)
 class GeetestVerifierTest {
@@ -112,6 +117,37 @@ class GeetestVerifierTest {
     void diagnosesBypassStatus() {
         assertThat(GeetestVerifier.diagnose("{\"status\":\"success\",\"result\":\"success\","
             + "\"reason\":\"bypass status\"}")).contains("主动放行");
+    }
+
+    @Test
+    void duplicateSubmissionForcesResetWithoutCallingGeetest() throws Exception {
+        Field field = GeetestVerifier.class.getDeclaredField("SEEN_LOT_NUMBERS");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<String, Long> seen = (Map<String, Long>) field.get(null);
+        String lot = "duplicate-lot-" + System.nanoTime();
+        seen.put(lot, System.currentTimeMillis() - 13000);
+
+        GeetestVerifier verifier = new GeetestVerifier();
+        CaptchaSetting setting = new CaptchaSetting();
+        setting.setProvider("geetest");
+        setting.setGeetestId("0123456789abcdef0123456789abcdef");
+        setting.setGeetestKey("test-key");
+
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.post("/login")
+                .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .body("lot_number=" + lot + "&captcha_output=out"
+                    + "&pass_token=pass&gen_time=1700000000"));
+
+        assertThat(verifier.verify(exchange, setting).block()).isFalse();
+        assertThat(exchange.getAttributes().get(CaptchaWebFilter.FORCE_RESET_KEY))
+            .isEqualTo(Boolean.TRUE);
+        String reason = (String) exchange.getAttributes()
+            .get(CaptchaWebFilter.DIAGNOSTIC_KEY);
+        assertThat(reason).contains("13").contains("重复提交")
+            .contains("重新完成人机验证");
+        assertThat(GeetestVerifier.duplicateDiagnostic(13)).contains("强制重置验证");
     }
 
     @Test
