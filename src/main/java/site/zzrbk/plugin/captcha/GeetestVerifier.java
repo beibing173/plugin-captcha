@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 @Component
 public class GeetestVerifier implements CaptchaVerifier {
@@ -28,6 +29,9 @@ public class GeetestVerifier implements CaptchaVerifier {
     /** 最近见过的 lot_number，用于识别同一凭证被重复提交（pass_token 一次性）。 */
     private static final Map<String, Long> SEEN_LOT_NUMBERS = new ConcurrentHashMap<>();
     private static final long LOT_NUMBER_TTL_MS = Duration.ofMinutes(10).toMillis();
+    /** 定期清理只用于防止内存无限增长，间隔远大于凭证时效，避免把旧记录清成「全新凭证」。 */
+    private static final long CLEANUP_INTERVAL_MS = Duration.ofHours(1).toMillis();
+    private static final AtomicLong LAST_CLEANUP = new AtomicLong(System.currentTimeMillis());
 
     @Override
     public boolean supports(CaptchaProvider provider) {
@@ -92,18 +96,33 @@ public class GeetestVerifier implements CaptchaVerifier {
             }
 
             long now = System.currentTimeMillis();
+            long lastCleanup = LAST_CLEANUP.get();
+            if (now - lastCleanup > CLEANUP_INTERVAL_MS
+                    && LAST_CLEANUP.compareAndSet(lastCleanup, now)) {
+                SEEN_LOT_NUMBERS.entrySet().removeIf(e -> now - e.getValue() > LOT_NUMBER_TTL_MS);
+            }
             if (SEEN_LOT_NUMBERS.size() > 2000) {
                 SEEN_LOT_NUMBERS.entrySet().removeIf(e -> now - e.getValue() > LOT_NUMBER_TTL_MS);
             }
             Long firstSeen = SEEN_LOT_NUMBERS.putIfAbsent(lotNumber, now);
             if (firstSeen != null) {
                 long ageSec = (now - firstSeen) / 1000;
-                log.warn("Geetest: duplicate lot_number submitted (first seen {}s ago) "
-                        + "- pass_token is single-use, forcing front-end verification reset", ageSec);
-                // 13 秒级别的重复提交不是双击，而是上一次登录没成功后页面回到登录页，
-                // 旧凭证残留在表单里被再次提交（浏览器表单恢复 / 极验 SDK 自带隐藏字段 / 表单重建）。
-                // 仅报错会让失败次数累积到「跳过」阈值，等于用应急放行掩盖问题，因此下发强制重置标记。
-                diagnostic(exchange, duplicateDiagnostic(ageSec));
+                // 超过 10 分钟窗口的旧凭证不能按「刚刚重复提交」解释：说明登录页长时间没刷新，
+                // 浏览器/前端框架把很久以前的凭证留到了现在。两种情形都必须强制重置，
+                // 且不能计入失败次数，否则会被「跳过」掩盖。
+                if (now - firstSeen > LOT_NUMBER_TTL_MS) {
+                    log.warn("Geetest: stale credential resubmitted ({}s ago) - "
+                            + "forcing front-end verification reset", ageSec);
+                    SEEN_LOT_NUMBERS.put(lotNumber, now);
+                    diagnostic(exchange, staleCredentialDiagnostic(ageSec));
+                } else {
+                    log.warn("Geetest: duplicate lot_number submitted (first seen {}s ago) "
+                            + "- pass_token is single-use, forcing front-end verification reset",
+                            ageSec);
+                    // 13 秒级别的重复提交不是双击，而是上一次登录没成功后页面回到登录页，
+                    // 旧凭证残留在表单里被再次提交（浏览器表单恢复 / 极验 SDK 自带隐藏字段 / 表单重建）。
+                    diagnostic(exchange, duplicateDiagnostic(ageSec));
+                }
                 exchange.getAttributes().put(CaptchaWebFilter.FORCE_RESET_KEY, Boolean.TRUE);
                 return Mono.just(false);
             }
@@ -133,6 +152,12 @@ public class GeetestVerifier implements CaptchaVerifier {
                     .map(responseBody -> {
                         boolean ok = parseResponse(responseBody);
                         if (!ok) {
+                            // 极验判定「凭证已被用过 / 已过期」时同样要让前端强制重置，
+                            // 否则下一次提交还会把同一份残留凭证再送一次。
+                            if (requiresReset(responseBody)) {
+                                exchange.getAttributes().put(
+                                        CaptchaWebFilter.FORCE_RESET_KEY, Boolean.TRUE);
+                            }
                             diagnostic(exchange, diagnose(responseBody));
                         }
                         return ok;
@@ -165,6 +190,26 @@ public class GeetestVerifier implements CaptchaVerifier {
         return "同一份极验凭证被重复提交（距上次 " + ageSec
                 + " 秒）；极验 pass_token 一次性，重复提交必然失败。常见于登录失败后未重新验证就再次点击登录，"
                 + "或浏览器恢复了旧表单值。插件已强制重置验证，请重新完成人机验证后再登录";
+    }
+
+    /** 凭证远超时效后又被提交：登录页长时间未刷新，旧凭证被浏览器/前端框架留到了现在。 */
+    static String staleCredentialDiagnostic(long ageSec) {
+        return "极验凭证是 " + ageSec + " 秒前（约 " + (ageSec / 60)
+                + " 分钟前）已提交过的旧凭证；极验 pass_token 一次性且有时效，"
+                + "登录页长时间未刷新导致旧凭证被再次提交。插件已强制重置验证，"
+                + "请刷新登录页后重新完成人机验证再登录";
+    }
+
+    /** 极验判定凭证已被消费/过期/不配套时，前端必须重置，否则会继续复用残留凭证。 */
+    static boolean requiresReset(String body) {
+        try {
+            String reason = new ObjectMapper().readTree(body).path("reason")
+                    .asText("").toLowerCase();
+            return reason.contains("pass_token") || reason.contains("expire")
+                    || reason.contains("used") || reason.contains("lot_number");
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**

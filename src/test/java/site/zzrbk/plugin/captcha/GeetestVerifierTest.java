@@ -151,6 +151,49 @@ class GeetestVerifierTest {
     }
 
     @Test
+    void staleCredentialResubmissionGetsAccurateDiagnostic() throws Exception {
+        Field field = GeetestVerifier.class.getDeclaredField("SEEN_LOT_NUMBERS");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<String, Long> seen = (Map<String, Long>) field.get(null);
+        String lot = "stale-lot-" + System.nanoTime();
+        seen.put(lot, System.currentTimeMillis() - 1091000L);
+
+        GeetestVerifier verifier = new GeetestVerifier();
+        CaptchaSetting setting = new CaptchaSetting();
+        setting.setProvider("geetest");
+        setting.setGeetestId("0123456789abcdef0123456789abcdef");
+        setting.setGeetestKey("test-key");
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.post("/login")
+                .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .body("lot_number=" + lot + "&captcha_output=out"
+                    + "&pass_token=pass&gen_time=1700000000"));
+
+        assertThat(verifier.verify(exchange, setting).block()).isFalse();
+        assertThat(exchange.getAttributes().get(CaptchaWebFilter.FORCE_RESET_KEY))
+            .isEqualTo(Boolean.TRUE);
+        String reason = (String) exchange.getAttributes()
+            .get(CaptchaWebFilter.DIAGNOSTIC_KEY);
+        assertThat(reason).contains("旧凭证").contains("分钟前").contains("刷新登录页");
+        assertThat(GeetestVerifier.staleCredentialDiagnostic(1091))
+            .contains("18 分钟前").contains("长时间未刷新");
+    }
+
+    @Test
+    void detectsWhenProviderSaysCredentialWasConsumed() {
+        assertThat(GeetestVerifier.requiresReset(
+            "{\"result\":\"fail\",\"reason\":\"pass_token used\"}")).isTrue();
+        assertThat(GeetestVerifier.requiresReset(
+            "{\"result\":\"fail\",\"reason\":\"pass_token expire\"}")).isTrue();
+        assertThat(GeetestVerifier.requiresReset(
+            "{\"result\":\"fail\",\"reason\":\"lot_number not match\"}")).isTrue();
+        assertThat(GeetestVerifier.requiresReset(
+            "{\"result\":\"fail\",\"reason\":\"sign_token invalid\"}")).isFalse();
+        assertThat(GeetestVerifier.requiresReset("not json")).isFalse();
+    }
+
+    @Test
     void diagnosisNeverLeaksCaptchaArgs() {
         String secret = "secret-pass-token-xyz";
         String result = GeetestVerifier.diagnose("{\"status\":\"success\",\"result\":\"fail\","

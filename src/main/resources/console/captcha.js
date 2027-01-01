@@ -356,11 +356,19 @@
      * 提交窗口结束后，只要发现已提交过的流水号还残留在表单里就强制清掉。
      */
     function purgeStaleCredentials(){
-        if(!config||config.provider!=='geetest'||submittedLots.length===0)return;
+        if(!config||config.provider!=='geetest')return;
         if(Date.now()<submittingUntil)return;
-        var forms=document.querySelectorAll('form');
-        for(var i=0;i<forms.length;i++){
-            if(alreadySubmitted(fieldLot(forms[i]))){
+        // 登录页挂了很久没刷新：内存凭证早已超过 60 秒时效，主动作废并重置组件
+        if(geetestResult&&geetestStale()){
+            log('expiring idle geetest credential');
+            clearHidden(true);resetVerification();
+            return;
+        }
+        if(submittedLots.length===0)return;
+        // 全文档扫描：极验 SDK 可能把隐藏字段注入到 form 之外，只查 form 会漏
+        var lots=document.querySelectorAll('input[name="lot_number"]');
+        for(var i=0;i<lots.length;i++){
+            if(alreadySubmitted(lots[i].value)){
                 log('purging used geetest credential left in DOM');
                 clearHidden(true);resetVerification();
                 showToast('验证凭证已使用，请重新完成人机验证');
