@@ -22,7 +22,7 @@ Cloudflare Turnstile 时，登录和注册页面才会加载对应服务商脚�
 2. 用户完成验证后 SDK 回调返回一次性 token，令牌随登录或注册表单提交给 Halo。
 3. 插件以 `Authorization: Bearer <Secret>` 把 `token / purpose / siteKey` 通过 HTTPS
    POST 到 `<验证服务地址>/v1/verify`。
-4. 插件只在 HTTP 200 且 `success === true` 时继续认证请求，不信任前端任何布尔值。
+4. 插件只在 HTTP 2xx 且 `success === true` 时继续认证请求，不信任前端任何布尔值。
 
 ### 日志与保留
 

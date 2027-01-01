@@ -2,8 +2,13 @@ package site.zzrbk.plugin.captcha;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.sun.net.httpserver.HttpServer;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -192,6 +197,110 @@ class CorptchaVerifierTest {
         assertThat(new CorptchaVerifier().verify(exchange, setting).block()).isFalse();
         assertThat((String) exchange.getAttributes().get(CaptchaWebFilter.DIAGNOSTIC_KEY))
             .contains("无法连通 Corptcha").contains("Halo 服务器");
+    }
+
+    @Test
+    void acceptsEvery2xxSuccessStatus() {
+        // 文档写 200、线上实测 201，社区也反映状态码不统一：一律兼容 2xx
+        CorptchaVerifier verifier = new CorptchaVerifier();
+        for (int status : new int[]{200, 201, 202, 203, 206, 299}) {
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/login"));
+            assertThat(verifier.evaluate(exchange, status,
+                "{\"success\":true,\"riskLevel\":\"low\"}"))
+                .as("HTTP " + status + " 应当放行").isTrue();
+            assertThat(exchange.getAttributes().get(CaptchaWebFilter.DIAGNOSTIC_KEY))
+                .as("HTTP " + status + " 不应产生排障信息").isNull();
+        }
+        for (int status : new int[]{199, 300, 301, 400, 401, 429, 500, 502}) {
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/login"));
+            assertThat(verifier.evaluate(exchange, status, "{\"success\":true}"))
+                .as("HTTP " + status + " 不能放行").isFalse();
+        }
+    }
+
+    @Test
+    void twoXxWithoutStrictBooleanSuccessIsStillRejected() {
+        CorptchaVerifier verifier = new CorptchaVerifier();
+        assertThat(verifier.parseResponse("{\"success\":\"true\"}")).isFalse();
+        assertThat(verifier.parseResponse("{\"success\":true,\"errorCode\":\"UNKNOWN\"}"))
+            .isFalse();
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.post("/login"));
+        assertThat(verifier.evaluate(exchange, 201, "{}")).isFalse();
+        assertThat((String) exchange.getAttributes().get(CaptchaWebFilter.DIAGNOSTIC_KEY))
+            .contains("缺少 success=true").contains("201");
+    }
+
+    @Test
+    void http201CreatedSuccessResponsePassesEndToEnd() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        AtomicReference<String> authorization = new AtomicReference<>();
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        server.createContext("/v1/verify", http -> {
+            authorization.set(http.getRequestHeaders().getFirst("Authorization"));
+            requestBody.set(new String(http.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            byte[] out = "{\"success\":true,\"riskLevel\":\"low\"}"
+                .getBytes(StandardCharsets.UTF_8);
+            http.getResponseHeaders().set("Content-Type", "application/json");
+            http.sendResponseHeaders(201, out.length);
+            try (OutputStream os = http.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.start();
+        try {
+            CaptchaSetting setting = corptchaSetting();
+            setting.setCorptchaApiBaseUrl(
+                "http://127.0.0.1:" + server.getAddress().getPort());
+            String token = "fresh-201-token-" + System.nanoTime();
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/login")
+                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                    .body("corptcha-token=" + token));
+
+            assertThat(new CorptchaVerifier().verify(exchange, setting).block()).isTrue();
+            assertThat(authorization.get()).isEqualTo("Bearer cpt-test-secret");
+            assertThat(requestBody.get()).contains("\"purpose\":\"login\"")
+                .contains("\"siteKey\":\"cpt_test_site_key\"").contains(token);
+            assertThat(exchange.getAttributes().get(CaptchaWebFilter.DIAGNOSTIC_KEY)).isNull();
+            assertThat(exchange.getAttributes().get(CaptchaWebFilter.FORCE_RESET_KEY)).isNull();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void http201WithErrorCodeForcesResetEndToEnd() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/verify", http -> {
+            byte[] out = "{\"success\":false,\"errorCode\":\"TOKEN_NOT_FOUND\"}"
+                .getBytes(StandardCharsets.UTF_8);
+            http.getResponseHeaders().set("Content-Type", "application/json");
+            http.sendResponseHeaders(201, out.length);
+            try (OutputStream os = http.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.start();
+        try {
+            CaptchaSetting setting = corptchaSetting();
+            setting.setCorptchaApiBaseUrl(
+                "http://127.0.0.1:" + server.getAddress().getPort());
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/login")
+                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                    .body("corptcha-token=used-token-" + System.nanoTime()));
+
+            assertThat(new CorptchaVerifier().verify(exchange, setting).block()).isFalse();
+            assertThat(exchange.getAttributes().get(CaptchaWebFilter.FORCE_RESET_KEY))
+                .isEqualTo(Boolean.TRUE);
+            assertThat((String) exchange.getAttributes().get(CaptchaWebFilter.DIAGNOSTIC_KEY))
+                .contains("重复提交").contains("201");
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static CaptchaSetting corptchaSetting() {

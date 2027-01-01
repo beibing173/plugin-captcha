@@ -44,7 +44,7 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
     public static final String DIAGNOSTIC_KEY = "pluginCaptcha.failureReason";
 
     /** 当前插件版本，随发布同步更新；下发到登录页用于识别「服务端新、前端旧」的版本错配。 */
-    public static final String PLUGIN_VERSION = "1.3.0";
+    public static final String PLUGIN_VERSION = "1.3.1";
 
     /**
      * 极验凭证被重复提交时由 GeetestVerifier 置位：要求前端强制重置验证组件，

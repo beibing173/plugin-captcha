@@ -1,7 +1,7 @@
 ﻿(function(){
     'use strict';
     // 前端脚本版本：与服务端下发版本一起显示，用来一眼识别 CDN/浏览器缓存了旧登录页
-    var SCRIPT_VERSION='1.3.0';
+    var SCRIPT_VERSION='1.3.1';
     window.__captchaVersion=SCRIPT_VERSION;
     var config=null;
     var params=new URLSearchParams(location.search);

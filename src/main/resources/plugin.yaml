@@ -20,4 +20,4 @@ spec:
   issues: "https://github.com/beibing173/plugin-captcha/issues"
   settingName: "captcha-setting"
   configMapName: "captcha-config"
-  version: "1.3.0"
+  version: "1.3.1"

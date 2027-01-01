@@ -25,7 +25,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * 官方链路：前端 SDK 渲染组件，用户通过后 onSuccess 返回一次性 token；
  * 服务端把 {@code token / purpose / siteKey} 以 JSON POST 到
  * {@code <apiBaseUrl>/v1/verify}，请求头带 {@code Authorization: Bearer <Secret>}。
- * 只有 HTTP 200 且响应体 {@code success === true} 才算通过，绝不信任前端传来的布尔值。
+ * 只有 HTTP 2xx 且响应体 {@code success === true} 才算通过，绝不信任前端传来的布尔值。
+ * 文档写的是成功返回 200，但线上部分场景返回 201 Created（官方 Node / Java 示例也用
+ * {@code response.ok} / {@code isSuccessful()} 判定 2xx），因此不能写死 200。
  *
  * 与极验 / Cap 一样，令牌是一次性的：重复提交只会被服务端拒绝，所以沿用
  * 「只存令牌指纹、重复提交强制前端重置、不计入连续失败次数」的成熟策略。
@@ -132,9 +134,18 @@ public class CorptchaVerifier implements CaptchaVerifier {
         }));
     }
 
-    /** 官方规范：HTTP 200 且 success 严格为 true 才放行。 */
-    private boolean evaluate(ServerWebExchange exchange, int status, String body) {
-        boolean ok = status == 200 && parseResponse(body);
+    /**
+     * 一律按 2xx 判定成功状态码：文档写 200，线上实测 201 Created，
+     * 官方 Node/Java 示例也用 response.ok / isSuccessful()。全部兼容，别写死某一个值。
+     */
+    static boolean isSuccessStatus(int status) {
+        return status >= 200 && status < 300;
+    }
+
+    /** 2xx 且 success 严格为布尔 true 才放行，绝不信任前端传来的布尔值。 */
+    boolean evaluate(ServerWebExchange exchange, int status, String body) {
+        boolean ok = isSuccessStatus(status) && parseResponse(body);
+        log.info("Corptcha verify result: status={}, success={}", status, ok);
         if (ok) {
             return true;
         }
@@ -148,11 +159,12 @@ public class CorptchaVerifier implements CaptchaVerifier {
     Boolean parseResponse(String body) {
         try {
             JsonNode node = objectMapper.readTree(body);
+            String errorCode = node.path("errorCode").asText("");
             boolean success = node.path("success").isBoolean()
-                    && node.path("success").asBoolean(false);
+                    && node.path("success").asBoolean(false)
+                    && errorCode.isEmpty();
             if (!success) {
-                log.warn("Corptcha secondary validation failed: errorCode={}",
-                        node.path("errorCode").asText(""));
+                log.warn("Corptcha secondary validation failed: errorCode={}", errorCode);
             }
             return success;
         } catch (Exception e) {
@@ -173,8 +185,9 @@ public class CorptchaVerifier implements CaptchaVerifier {
             code = "";
             message = "";
         }
-        if (code.isEmpty() && status == 200) {
-            return "Corptcha 响应缺少 success=true（检查控制台站点配置与 Secret 是否正确）";
+        if (code.isEmpty() && isSuccessStatus(status)) {
+            return "Corptcha 响应（HTTP " + status + "）缺少 success=true"
+                    + "（检查控制台站点配置与 Secret 是否正确，或服务端返回格式有变化）";
         }
         String prefix = "Corptcha 二次校验未通过（HTTP " + status + "，"
                 + (code.isEmpty() ? "UNKNOWN" : code) + "）";

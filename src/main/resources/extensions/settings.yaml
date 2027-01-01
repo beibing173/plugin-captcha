@@ -9,8 +9,11 @@ spec:
       formSchema:
         - $formkit: select
           name: provider
+          id: provider
+          key: provider
           label: "验证服务商"
           value: local
+          help: "切换后下方只显示该服务商需要的配置，其它服务商的配置项自动隐藏；已填的值会保留，切回来不用重填"
           options:
             - label: "Corptcha（corptcha.com，推荐）"
               value: corptcha
@@ -29,81 +32,138 @@ spec:
           help: "关闭后登录与注册页不再显示验证框，也不再校验"
         - $formkit: switch
           name: allowSkip
+          id: allowSkip
+          key: allowSkip
           label: "允许连续失败后跳过验证（应急放行）"
           value: false
           help: "管理员手动开启/关闭。开启后，同一访客连续验证失败达到设定次数，会出现「跳过人机验证」按钮，避免被锁在后台外"
         - $formkit: number
           name: skipAfterFailures
+          if: "$get(allowSkip).value == true"
+          key: skipAfterFailures
+          preserve: true
           label: "连续失败多少次后允许跳过"
           value: 3
           help: "仅在上方的应急放行开关开启时生效，范围 1~20"
         - $formkit: number
           name: skipValidityMinutes
+          if: "$get(allowSkip).value == true"
+          key: skipValidityMinutes
+          preserve: true
           label: "跳过凭证有效期（分钟）"
           value: 10
           help: "范围 1~60，凭证为 HttpOnly 签名 Cookie，仅对同一访客有效"
-        - $formkit: text
-          name: geetestId
-          label: "极验 - 验证 ID (Captcha ID)"
-          value: ""
-          help: "在极验后台获取"
-        - $formkit: password
-          name: geetestKey
-          label: "极验 - 验证密钥 (Captcha Key)"
-          value: ""
-          help: "在极验后台获取"
-        - $formkit: text
-          name: cloudflareSiteKey
-          label: "Cloudflare - 站点密钥 (Site Key)"
-          value: ""
-          help: "在 Cloudflare Turnstile 后台获取"
-        - $formkit: password
-          name: cloudflareSecretKey
-          label: "Cloudflare - 密钥 (Secret Key)"
-          value: ""
-          help: "在 Cloudflare Turnstile 后台获取"
+
+        # ---- Corptcha ----
         - $formkit: text
           name: corptchaSiteKey
+          if: "$get(provider).value == 'corptcha'"
+          key: corptchaSiteKey
+          preserve: true
           label: "Corptcha - 站点 ID (Site ID)"
           value: ""
           help: "在 https://dash.corptcha.com 「站点管理」新建站点后复制，形如 cpt_xxxxxxxxxxxx；可以公开，会下发到登录页"
         - $formkit: password
           name: corptchaSecret
+          if: "$get(provider).value == 'corptcha'"
+          key: corptchaSecret
+          preserve: true
           label: "Corptcha - 站点密钥 (Secret)"
           value: ""
           help: "控制台站点「配置」里的密钥，只用于 Halo 服务端调用 /v1/verify，不会下发到浏览器；不是控制台登录密码"
         - $formkit: text
           name: corptchaApiBaseUrl
+          if: "$get(provider).value == 'corptcha'"
+          key: corptchaApiBaseUrl
+          preserve: true
           label: "Corptcha - 验证服务地址（可留空）"
           value: ""
           help: "留空使用官方 https://cpt-api.25y.cn；自建节点时才需要修改，结尾斜杠会自动去掉"
         - $formkit: text
           name: corptchaWidgetScriptUrl
+          if: "$get(provider).value == 'corptcha'"
+          key: corptchaWidgetScriptUrl
+          preserve: true
           label: "Corptcha - 验证组件脚本地址（可留空）"
           value: ""
           help: "留空使用官方 https://res.25y.cn/corptcha/corptcha.iife.js；自建节点可改成本节点自带的 /widget/corptcha.iife.js"
+
+        # ---- Cap ----
         - $formkit: text
           name: capApiEndpoint
+          if: "$get(provider).value == 'cap'"
+          key: capApiEndpoint
+          preserve: true
           label: "Cap - 服务端地址（站点密钥端点）"
           value: ""
           help: "形如 https://<你的 Cap 实例>/<站点密钥>/，结尾的斜杠会自动补齐。可在 Cap 控制台「Add Cap to your site」里找到；Secret Key 不要填在这里"
         - $formkit: password
           name: capSecretKey
+          if: "$get(provider).value == 'cap'"
+          key: capSecretKey
+          preserve: true
           label: "Cap - 秘密密钥 (Secret Key)"
           value: ""
           help: "在 Cap 控制台「Key settings → Add Cap to your site」复制，注意不是控制台登录用的 ADMIN_KEY"
         - $formkit: text
           name: capWidgetScriptUrl
+          if: "$get(provider).value == 'cap'"
+          key: capWidgetScriptUrl
+          preserve: true
           label: "Cap - 验证组件脚本地址（可留空）"
           value: ""
           help: "留空使用官方 CDN https://cdn.jsdelivr.net/npm/cap-widget@0.1.71；国内访问不稳时可改成本站点自托管的 widget.js 地址"
+
+        # ---- 本地图形验证码 ----
         - $formkit: number
           name: localCaptchaWidth
+          if: "$get(provider).value == 'local'"
+          key: localCaptchaWidth
+          preserve: true
           label: "本地验证码 - 图片宽度"
           value: 130
           help: "验证码图片宽度(像素)，默认 130"
         - $formkit: number
           name: localCaptchaHeight
+          if: "$get(provider).value == 'local'"
+          key: localCaptchaHeight
+          preserve: true
           label: "本地验证码 - 图片高度"
           value: 48
           help: "验证码图片高度(像素)，默认 48"
+
+        # ---- 极验 Geetest ----
+        - $formkit: text
+          name: geetestId
+          if: "$get(provider).value == 'geetest'"
+          key: geetestId
+          preserve: true
+          label: "极验 - 验证 ID (Captcha ID)"
+          value: ""
+          help: "在极验后台获取（行为验证 4.0 的 ID，与 3.0 不通用）"
+        - $formkit: password
+          name: geetestKey
+          if: "$get(provider).value == 'geetest'"
+          key: geetestKey
+          preserve: true
+          label: "极验 - 验证密钥 (Captcha Key)"
+          value: ""
+          help: "在极验后台获取"
+
+        # ---- Cloudflare Turnstile ----
+        - $formkit: text
+          name: cloudflareSiteKey
+          if: "$get(provider).value == 'cloudflare'"
+          key: cloudflareSiteKey
+          preserve: true
+          label: "Cloudflare - 站点密钥 (Site Key)"
+          value: ""
+          help: "在 Cloudflare Turnstile 后台获取"
+        - $formkit: password
+          name: cloudflareSecretKey
+          if: "$get(provider).value == 'cloudflare'"
+          key: cloudflareSecretKey
+          preserve: true
+          label: "Cloudflare - 密钥 (Secret Key)"
+          value: ""
+          help: "在 Cloudflare Turnstile 后台获取"
