@@ -168,11 +168,91 @@ class CaptchaWebFilterTest {
         StepVerifier.create(filter.filter(exchange, chain)).verifyComplete();
 
         assertThat(exchange.getResponse().getHeaders().getFirst("Cache-Control"))
-            .contains("no-store");
+            .contains("no-store").contains("s-maxage=0");
+        assertThat(exchange.getResponse().getHeaders().getFirst("CDN-Cache-Control"))
+            .isEqualTo("no-store");
         String body = exchange.getResponse().getBodyAsString().block();
         assertThat(body).contains("\"pluginVersion\":\"" + CaptchaWebFilter.PLUGIN_VERSION + "\"");
         assertThat(body).contains("var SCRIPT_VERSION='" + CaptchaWebFilter.PLUGIN_VERSION + "'");
         assertThat(body).contains("window.__captchaVersion=SCRIPT_VERSION");
+    }
+
+    @Test
+    void capConfigIsPublishedWithoutSecretKey() {
+        ReactiveSettingFetcher settingFetcher = mock(ReactiveSettingFetcher.class);
+        CaptchaSetting setting = localSetting(6);
+        setting.setProvider("cap");
+        setting.setCapApiEndpoint("https://cap.example.com/sitekey");
+        setting.setCapSecretKey("sk-this-must-never-reach-browser");
+        setting.setCapWidgetScriptUrl("https://cdn.example.com/widget.js");
+        when(settingFetcher.fetch(eq(CaptchaSetting.GROUP), eq(CaptchaSetting.class)))
+            .thenReturn(Mono.just(setting));
+        CaptchaWebFilter filter = new CaptchaWebFilter(
+            settingFetcher, List.of(), mock(CaptchaCodeStore.class));
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("/login").build());
+        WebFilterChain chain = e -> {
+            e.getResponse().getHeaders().setContentType(MediaType.TEXT_HTML);
+            return e.getResponse().writeWith(Mono.just(
+                e.getResponse().bufferFactory().wrap(
+                    "<html><body><form><input type=\"password\"></form></body></html>"
+                        .getBytes())));
+        };
+
+        StepVerifier.create(filter.filter(exchange, chain)).verifyComplete();
+
+        String body = exchange.getResponse().getBodyAsString().block();
+        assertThat(body).contains("\"provider\":\"cap\"")
+            .contains("\"capApiEndpoint\":\"https://cap.example.com/sitekey/\"")
+            .contains("\"capWidgetScriptUrl\":\"https://cdn.example.com/widget.js\"")
+            .doesNotContain("capSecretKey")
+            .doesNotContain("sk-this-must-never-reach-browser");
+    }
+
+    @Test
+    void runtimeVersionEndpointIsNotCacheableAndDoesNotLeakToChain() {
+        ReactiveSettingFetcher settingFetcher = mock(ReactiveSettingFetcher.class);
+        CaptchaWebFilter filter = new CaptchaWebFilter(
+            settingFetcher, List.of(), mock(CaptchaCodeStore.class));
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("/captcha_version").build());
+        AtomicBoolean chainReached = new AtomicBoolean();
+        WebFilterChain chain = e -> {
+            chainReached.set(true);
+            return e.getResponse().setComplete();
+        };
+
+        StepVerifier.create(filter.filter(exchange, chain)).verifyComplete();
+
+        assertThat(chainReached).isFalse();
+        assertThat(exchange.getResponse().getBodyAsString().block())
+            .isEqualTo("{\"version\":\"" + CaptchaWebFilter.PLUGIN_VERSION + "\"}");
+        assertThat(exchange.getResponse().getHeaders().getFirst("Cache-Control"))
+            .contains("no-store").contains("s-maxage=0");
+        assertThat(exchange.getResponse().getHeaders().getFirst("CDN-Cache-Control"))
+            .isEqualTo("no-store");
+    }
+
+    @Test
+    void failureRedirectIsNotCacheable() {
+        ReactiveSettingFetcher settingFetcher = mock(ReactiveSettingFetcher.class);
+        when(settingFetcher.fetch(eq(CaptchaSetting.GROUP), eq(CaptchaSetting.class)))
+            .thenReturn(Mono.just(localSetting(6)));
+        CaptchaWebFilter filter = new CaptchaWebFilter(
+            settingFetcher, List.of(new LocalCaptchaVerifier(mock(CaptchaCodeStore.class))),
+            mock(CaptchaCodeStore.class));
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.post("/login")
+                .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .body("captcha_code=WRONG"));
+
+        StepVerifier.create(filter.filter(exchange, e -> Mono.empty())).verifyComplete();
+
+        assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.FOUND);
+        assertThat(exchange.getResponse().getHeaders().getFirst("Cache-Control"))
+            .contains("no-store").contains("s-maxage=0");
+        assertThat(exchange.getResponse().getHeaders().getFirst("Pragma"))
+            .isEqualTo("no-cache");
     }
 
     private static CaptchaSetting localSetting(int length) {

@@ -12,6 +12,8 @@ spec:
           label: "验证服务商"
           value: local
           options:
+            - label: "Cap（trycap.dev，推荐）"
+              value: cap
             - label: "本地图形验证码"
               value: local
             - label: "极验 Geetest"
@@ -58,6 +60,21 @@ spec:
           label: "Cloudflare - 密钥 (Secret Key)"
           value: ""
           help: "在 Cloudflare Turnstile 后台获取"
+        - $formkit: text
+          name: capApiEndpoint
+          label: "Cap - 服务端地址（站点密钥端点）"
+          value: ""
+          help: "形如 https://<你的 Cap 实例>/<站点密钥>/，结尾的斜杠会自动补齐。可在 Cap 控制台「Add Cap to your site」里找到；Secret Key 不要填在这里"
+        - $formkit: password
+          name: capSecretKey
+          label: "Cap - 秘密密钥 (Secret Key)"
+          value: ""
+          help: "在 Cap 控制台「Key settings → Add Cap to your site」复制，注意不是控制台登录用的 ADMIN_KEY"
+        - $formkit: text
+          name: capWidgetScriptUrl
+          label: "Cap - 验证组件脚本地址（可留空）"
+          value: ""
+          help: "留空使用官方 CDN https://cdn.jsdelivr.net/npm/cap-widget@0.1.71；国内访问不稳时可改成本站点自托管的 widget.js 地址"
         - $formkit: number
           name: localCaptchaWidth
           label: "本地验证码 - 图片宽度"

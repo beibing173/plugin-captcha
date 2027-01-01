@@ -44,7 +44,7 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
     public static final String DIAGNOSTIC_KEY = "pluginCaptcha.failureReason";
 
     /** 当前插件版本，随发布同步更新；下发到登录页用于识别「服务端新、前端旧」的版本错配。 */
-    public static final String PLUGIN_VERSION = "1.1.7";
+    public static final String PLUGIN_VERSION = "1.2.0";
 
     /**
      * 极验凭证被重复提交时由 GeetestVerifier 置位：要求前端强制重置验证组件，
@@ -155,6 +155,11 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
         }
 
         if (method == HttpMethod.GET) {
+            // 独立版本探针：CDN 可以缓存 /login 的 HTML，但不会缓存这个每次带随机参数的
+            // 动态请求。页面里的内联脚本据此发现自己已经被缓存成旧版本并自动绕缓存重载。
+            if ("/captcha_version".equals(path)) {
+                return serveRuntimeVersion(exchange);
+            }
             if ("/captcha_image".equals(path)) {
                 return settingFetcher.fetch("basic", CaptchaSetting.class)
                         .timeout(Duration.ofSeconds(3))
@@ -235,6 +240,20 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
         return response.writeWith(Mono.just(response.bufferFactory().wrap(imageBytes)));
     }
 
+    /** 版本探针响应：只回显插件版本，绝不兜底放行任何登录请求。 */
+    private Mono<Void> serveRuntimeVersion(ServerWebExchange exchange) {
+        ServerHttpResponse response = exchange.getResponse();
+        response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+        response.getHeaders().set("Cache-Control",
+                "no-store, no-cache, must-revalidate, max-age=0, s-maxage=0");
+        response.getHeaders().set("CDN-Cache-Control", "no-store");
+        response.getHeaders().set("Pragma", "no-cache");
+        byte[] body = ("{\"version\":\"" + PLUGIN_VERSION + "\"}")
+                .getBytes(StandardCharsets.UTF_8);
+        response.getHeaders().setContentLength(body.length);
+        return response.writeWith(Mono.just(response.bufferFactory().wrap(body)));
+    }
+
     private Mono<Void> rejectImage(ServerWebExchange exchange) {
         ServerHttpResponse response = exchange.getResponse();
         response.setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
@@ -251,8 +270,12 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
         ServerHttpResponse originalResponse = exchange.getResponse();
         // 登录/注册页 HTML 内联着 captcha.js 全文，是动态内容，绝不能被 CDN 缓存。
         // 否则源站升级后 CDN 仍发放旧脚本，形成「服务端新、前端旧」的版本错配：
-        // 服务端已强制重置，前端却仍提交旧凭证。阿里云 CDN 遵循源站 Cache-Control 时不缓存本页。
-        originalResponse.getHeaders().set("Cache-Control", "no-store, no-cache, must-revalidate");
+        // 服务端已强制重置，前端却仍提交旧凭证。
+        // s-maxage=0 / max-age=0 / CDN-Cache-Control 覆盖「只认共享缓存过期时间」或
+        // 「忽略源站 Cache-Control」等 CDN 配置；前端另有版本错配自动绕缓存兜底。
+        originalResponse.getHeaders().set("Cache-Control",
+                "no-store, no-cache, must-revalidate, max-age=0, s-maxage=0");
+        originalResponse.getHeaders().set("CDN-Cache-Control", "no-store");
         originalResponse.getHeaders().set("Pragma", "no-cache");
         originalResponse.getHeaders().set("Expires", "0");
         ServerHttpResponse decoratedResponse =
@@ -333,6 +356,10 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
             config.put("enabled", setting.getEnabled());
             config.put("geetestId", setting.getGeetestId());
             config.put("cloudflareSiteKey", setting.getCloudflareSiteKey());
+            // Cap 只下发公开的端点与 widget 脚本地址，Secret Key 永远留在服务端
+            config.put("capApiEndpoint", setting.getValidatedCapApiEndpoint());
+            config.put("capWidgetScriptUrl", setting.getValidatedCapWidgetScriptUrl(
+                    CapVerifier.DEFAULT_WIDGET_SCRIPT));
             config.put("captchaImageUrl", "/captcha_image");
             config.put("localCaptchaLength", setting.getValidatedLocalCaptchaLength());
             config.put("allowSkip", setting.isAllowSkip());
@@ -386,6 +413,11 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
             }
             location += "&captcha_reason=" + URLEncoder.encode(text, StandardCharsets.UTF_8);
         }
+        // 302 也不能被 CDN 缓存：URL 里带着本次失败的排障参数，
+        // 一旦被缓存，后续访客会看到别人的错误提示，甚至拿到错配的重定向。
+        response.getHeaders().set("Cache-Control",
+                "no-store, no-cache, must-revalidate, max-age=0, s-maxage=0");
+        response.getHeaders().set("Pragma", "no-cache");
         response.setStatusCode(HttpStatus.FOUND);
         response.getHeaders().setLocation(URI.create(location));
         return response.setComplete();

@@ -1,10 +1,11 @@
 # 人机验证 — Halo 登录注册验证插件
 
-为 Halo 登录和注册页面添加人机验证，支持本地图形验证码、Geetest 和 Cloudflare
-Turnstile。要求 Halo 2.20.0 或更高版本、Java 21。
+为 Halo 登录和注册页面添加人机验证，支持 **Cap（trycap.dev）**、本地图形验证码、
+Geetest 和 Cloudflare Turnstile。要求 Halo 2.20.0 或更高版本、Java 21。
 
 ## 功能
 
+- **Cap（推荐）**：开源、可自托管的工作量证明验证，无图片、无 Cookie、不向第三方上报数据。
 - 本地验证码默认启用，不依赖第三方网络服务。
 - 本地验证码固定为 6 位，设置、页面输入和服务端校验使用同一长度限制。
 - Geetest 和 Cloudflare Turnstile 均执行服务端二次校验。
@@ -15,7 +16,7 @@ Turnstile。要求 Halo 2.20.0 或更高版本、Java 21。
 
 ## 版本
 
-当前稳定版 **v1.1.7**（要求 Halo 2.20.0+、Java 21）。安装包与历史版本见
+当前稳定版 **v1.2.0**（要求 Halo 2.20.0+、Java 21）。安装包与历史版本见
 [Releases](https://github.com/beibing173/plugin-captcha/releases)。
 
 ## 安装
@@ -30,13 +31,30 @@ Turnstile。要求 Halo 2.20.0 或更高版本、Java 21。
 原有配置会保留。新增的应急放行开关**默认关闭**，升级后不会改变站点现有行为；
 需要用到时再到“人机验证设置”里手动打开。
 
-从任何 1.1.x 升级到 1.1.7 同样是「插件管理 → 升级 → 上传新 jar」，配置全部保留。
-升级后务必 **Ctrl+F5 刷新一次登录页**，因为极验凭证生命周期修复主要在页面脚本 `captcha.js` 里，
-浏览器可能仍缓存旧脚本。注意 `captcha.js` 是插件**内联注入到 `/login` 的 HTML** 里的，
-没有独立的 `.js` 请求；如果站点前面挂了阿里云 CDN 之类的服务，需要刷新 CDN 上的 `/login` 页面缓存
-（详见「问题排查」）。
+从任何 1.1.x 升级到 1.2.0 同样是「插件管理 → 升级 → 上传新 jar」，配置全部保留。
+升级后务必 **Ctrl+F5 刷新一次登录页**。注意 `captcha.js` 是插件**内联注入到 `/login` 的 HTML** 里的，
+没有独立的 `.js` 请求；如果站点前面挂了阿里云 CDN，建议按「问题排查」做一次 URL 刷新并把
+登录/注册路径配置为不缓存。
+
+**1.2.0 起不再需要每次升级都手动刷 CDN**：页面脚本会通过不被缓存的 `/captcha_version`
+探针拿到服务端真实版本，发现自己是缓存的旧页面时自动带随机参数重载，绕过 CDN 回源。
 
 ## 更新日志
+
+### v1.2.0
+
+**新增 Cap 服务商 + 彻底解决 CDN 缓存旧登录页**。极验可以不用了，配置里直接切到 Cap。
+
+- 新增 **Cap（trycap.dev）** 服务商：前端 `<cap-widget>` 求解 PoW，服务端按官方
+  `/siteverify` 规范用 `secret` + `response` 做二次校验（与 reCAPTCHA 请求格式兼容）。
+- Cap 令牌一次性，因此复用已验证过的凭证生命周期：只留内存、提交前最后一刻写入 `cap-token`、
+  提交后作废、登录失败回登录页时无条件清理并重建组件；服务端重复令牌识别只存 SHA-256 指纹，
+  重复提交强制重置且不计入连续失败次数。
+- 后台新增三项配置：站点密钥端点、Secret Key、可选的验证组件脚本地址（国内可改成自托管）。
+- **CDN 缓存三层防护**：登录/注册页与 302 重定向统一 `no-store` + `s-maxage=0` +
+  `CDN-Cache-Control: no-store`；新增不被缓存的 `GET /captcha_version` 版本探针；
+  脚本发现自己比服务端旧时自动带 `_capBust` 参数重载本页绕过 CDN，且不会死循环。
+  修掉了 1.1.7 版本自检「两个值都在同一缓存页面里、查不出错配」的漏洞。
 
 ### v1.1.7
 
@@ -199,17 +217,57 @@ gradle/wrapper/      可复现的 Gradle Wrapper
 
 | 配置项 | 说明 |
 | --- | --- |
-| 验证服务商 | `local`、`geetest` 或 `cloudflare` |
+| 验证服务商 | `cap`（推荐）、`local`、`geetest` 或 `cloudflare` |
 | 启用人机验证 | 全局开关，管理员可在后台手动开启/关闭 |
 | 允许连续失败后跳过验证 | 应急放行开关，默认关闭；开启后达到失败阈值会出现「跳过人机验证」按钮 |
 | 连续失败多少次后允许跳过 | 默认 3 次，范围 1~20 |
 | 跳过凭证有效期 | 默认 10 分钟，范围 1~60；凭证为绑定客户端的 HttpOnly 签名 Cookie |
 | Geetest ID / Key | **必须是极验行为验证第四代 4.0** 的 Captcha ID / Key；第三代 3.0 不通用 |
 | Cloudflare Site Key / Secret Key | Turnstile Widget 配置 |
+| Cap - 服务端地址 | `https://<Cap 实例>/<站点密钥>/`，结尾斜杠自动补齐；只允许 http/https |
+| Cap - 秘密密钥 (Secret Key) | 在 Cap 控制台「Add Cap to your site」复制，**不是 ADMIN_KEY** |
+| Cap - 验证组件脚本地址 | 可留空走官方 jsDelivr CDN；国内访问不稳时填自托管 `widget.js` 地址 |
 | 图片宽度 / 高度 | 本地验证码图片尺寸，默认 130 × 48 |
 
 应急放行只在同一访客连续验证失败达到阈值后签发凭证，凭证不可伪造、不能跨客户端使用，
 验证成功后立即清除。配置读取或验证码服务异常时会放行并写入错误日志，避免管理员被锁在后台外。
+
+### 使用 Cap（trycap.dev）
+
+Cap 由两部分组成：浏览器里的 **验证组件**（`<cap-widget>`，约 25 kB）和
+**capd 服务端**（签发质询、校验令牌、提供控制台）。两者都是开源 Apache 2.0，可自托管。
+
+**第 1 步：准备 Cap 服务端**
+
+如果已经有 Cap 控制台（例如你自己在用的托管控制台），跳过这步，直接去「创建站点密钥」。
+否则用官方 Docker 快速上手，在服务器上执行：
+
+```bash
+curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/tiagozip/cap/main/capd/docker-compose.duckdb.yml
+echo "ADMIN_KEY=$(openssl rand -hex 24)" > .env
+docker compose up -d
+```
+
+打开 `http://localhost:3000`，用 `.env` 里的 `ADMIN_KEY` 登录（它是控制台密码）。
+生产环境还需要给 capd 一个**公开 HTTPS 地址**（反向代理或 Tunnel），因为验证组件要直接从访客浏览器访问它。
+
+**第 2 步：创建站点密钥**
+
+控制台点 **Create site key**，起个名字（保护级别保持默认 Balanced 即可），
+复制 **Site key** 和 **Secret key**（或点 Copy as .env 拿到 `CAP_SITE_KEY` / `CAP_SECRET`）。
+Secret key 可在「Key settings → Add Cap to your site」再次查看。
+
+**第 3 步：在插件里填配置**
+
+1. Halo 后台 →「插件 → 人机验证 → 人机验证设置」→ 验证服务商选 **Cap（trycap.dev，推荐）**。
+2. 「Cap - 服务端地址」填 `https://<你的 Cap 实例>/<站点密钥>/`，例如 `https://cap.example.com/abc123/`。
+   **注意结尾要带站点密钥路径**，不要只填控制台首页；结尾斜杠插件会自动补。
+3. 「Cap - 秘密密钥」粘贴第 2 步的 Secret key。**不要填 ADMIN_KEY**，这是官方文档里最常见的配置错误。
+4. 「Cap - 验证组件脚本地址」留空即可（官方 `https://cdn.jsdelivr.net/npm/cap-widget@0.1.71`）。
+   国内若 jsDelivr 被拦截导致验证框报错，把 `widget.js` 放到自己站点并填写完整 URL。
+5. 保存，登录页 **Ctrl+F5**，完成一次验证后登录。
+
+配置里**不会**把 Secret key 下发到浏览器；令牌只以指纹形式留在服务端内存用于重复检测。
 
 ### 应急放行怎么用
 
@@ -226,10 +284,16 @@ gradle/wrapper/      可复现的 Gradle Wrapper
 
 | 现象 | 处理 |
 | --- | --- |
+| 切到 Cap 后验证框报「脚本加载失败」 | 官方 widget 默认从 jsDelivr 加载，国内可能被拦截。把 `widget.js` 放到自己站点，在「Cap - 验证组件脚本地址」填完整 URL 后保存并重刷登录页 |
+| 排障信息含「Cap 服务端地址或 Secret Key 未配置」 | 端点要以 `https://` 开头且指向站点密钥路径；Secret Key 不是 ADMIN_KEY |
+| 排障信息含「invalid secret」或 HTTP 403 | Secret Key 与端点里的站点密钥不匹配，或 Cap 实例版本过旧（旧版哈希密钥会返回 403，需重置 Secret Key） |
+| 排障信息含「无法连通 Cap 服务端」 | 请求是 **Halo 服务器**发出的，浏览器开代理没用；确认服务器能访问所填端点，且 capd 有公开 HTTPS 地址 |
+| 排障信息含「同一份 Cap 令牌被重复提交」 | 令牌一次性，登录失败后旧令牌残留又被提交。插件已强制重置并清空残留字段，重新完成一次验证即可；不会累积失败次数 |
 | 验证框不显示 | 页面会显示具体原因；极验 / Turnstile 多为网络或 CSP 拦截脚本，也可检查是否填了 Captcha ID / Site Key |
 | 极验显示「验证通过」却提示未通过 | 绿色通过是前端组件给的，还需服务端二次校验。**升级到 1.1.5**，登录页会显示「【排障信息】」，把那段文字发给作者即可定位。常见：`pass_token error` / `pass_token used` 是凭证被复用或错配（1.1.4 重写凭证生命周期、1.1.5 修复重复提交），`pass_token expire` 是过期，`-50103 not captcha` 是 ID/Key 不匹配，`sign_token` 相关多为 Captcha Key 不对；也可看 Halo 日志 `Geetest fingerprint:` 与 `Geetest: duplicate lot_number` |
 | 排障信息显示「同一份极验凭证被重复提交」 | 这是登录失败后旧凭证未被清理又被提交。**升级到 1.1.5** 后插件会强制重置验证并清空残留字段，重新完成一次人机验证即可；重复提交不再累积失败次数，也不会误触发「跳过」 |
 | 排障块底部显示「服务端 1.1.7 / 前端脚本 1.1.5」这类不一致 | 说明 CDN 或浏览器缓存了旧登录页 HTML（内联脚本是旧的）。在阿里云 CDN 控制台刷新 `/login`、`/registration`，再 Ctrl+F5；升级到 1.1.7 后源站会下发 `Cache-Control: no-store`，CDN 不再缓存该页 |
+| 升级插件后 CDN 还是给旧登录页 | 1.2.0 起脚本会通过 `/captcha_version` 探针发现版本错配并**自动带随机参数重载**绕过 CDN，无需手动刷新。若仍不生效，在阿里云 CDN 控制台把 `/login`、`/registration` 配置为不缓存/动态回源，并做一次 URL 刷新 |
 | 站点前面挂了阿里云 CDN，升级后验证框行为还是旧的 | CDN 按扩展名的「JS 不缓存」规则管不到内联脚本；真正可能被缓存的是 `/login` 的 **HTML 页面**。在阿里云 CDN 控制台做一次 **URL 刷新**（`/login`、`/registration`），或把登录/注册路径配置为动态请求直接回源，再 Ctrl+F5 强刷。注意黄色【排障信息】的文字由服务端写在 302 参数里，与 CDN 无关 |
 | 排障信息里「距上次」是几百上千秒、结尾只有「请刷新登录页重新完成验证」 | 这句是 **1.1.4 的原句**，说明插件还没升级到 1.1.5（或 Halo 仍在加载旧 jar）。请按上面的升级步骤操作，升级后文案会包含「插件已强制重置验证」 |
 | 验证码图片加载失败 | 多为图片请求被限流，点击图片或刷新按钮重试 |
@@ -249,6 +313,9 @@ gradle/wrapper/      可复现的 Gradle Wrapper
 - 强制重置的重复提交不计入连续失败次数，也不会签发跳过凭证（连续 3 次同样不发）。
 - 超时的旧凭证与极验返回 `pass_token used` / `expire` 时同样下发强制重置，并给出对应诊断文案。
 - 登录页注入 `Cache-Control: no-store`，并下发服务端版本号与前端脚本版本号用于版本自检。
+- Cap 的 `/siteverify` 响应判定、错误诊断、令牌指纹与重复令牌强制重置、端点/脚本地址合法性。
+- Cap 配置只下发公开的端点与脚本地址，Secret Key 不进入登录页。
+- `/captcha_version` 探针返回当前版本且不被缓存、不把请求透传给后续过滤器；302 响应不被缓存。
 
 ## 许可证
 

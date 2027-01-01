@@ -11,6 +11,10 @@ public class CaptchaSetting {
     private String geetestKey = "";
     private String cloudflareSiteKey = "";
     private String cloudflareSecretKey = "";
+    // Cap（trycap.dev / capd）：widget 端点形如 https://cap.example.com/<site-key>/
+    private String capApiEndpoint = "";
+    private String capSecretKey = "";
+    private String capWidgetScriptUrl = "";
     private Integer localCaptchaLength = LOCAL_CAPTCHA_LENGTH;
     private Integer localCaptchaWidth = 130;
     private Integer localCaptchaHeight = 48;
@@ -37,6 +41,41 @@ public class CaptchaSetting {
 
     public String getCloudflareSecretKey() { return cloudflareSecretKey; }
     public void setCloudflareSecretKey(String cloudflareSecretKey) { this.cloudflareSecretKey = cloudflareSecretKey; }
+
+    public String getCapApiEndpoint() { return capApiEndpoint; }
+    public void setCapApiEndpoint(String capApiEndpoint) { this.capApiEndpoint = capApiEndpoint; }
+
+    public String getCapSecretKey() { return capSecretKey; }
+    public void setCapSecretKey(String capSecretKey) { this.capSecretKey = capSecretKey; }
+
+    public String getCapWidgetScriptUrl() { return capWidgetScriptUrl; }
+    public void setCapWidgetScriptUrl(String capWidgetScriptUrl) {
+        this.capWidgetScriptUrl = capWidgetScriptUrl;
+    }
+
+    /** Cap 服务端校验地址：只允许 http/https，去掉首尾空白并补齐结尾斜杠。 */
+    public String getValidatedCapApiEndpoint() {
+        if (capApiEndpoint == null) {
+            return "";
+        }
+        String endpoint = capApiEndpoint.trim();
+        if (!endpoint.startsWith("https://") && !endpoint.startsWith("http://")) {
+            return "";
+        }
+        if (!endpoint.endsWith("/")) {
+            endpoint += "/";
+        }
+        return endpoint;
+    }
+
+    /** widget 脚本地址可留空走官方 CDN；配置时同样只允许 http/https，避免注入非法脚本。 */
+    public String getValidatedCapWidgetScriptUrl(String defaultUrl) {
+        if (capWidgetScriptUrl == null || capWidgetScriptUrl.isBlank()) {
+            return defaultUrl;
+        }
+        String url = capWidgetScriptUrl.trim();
+        return (url.startsWith("https://") || url.startsWith("http://")) ? url : defaultUrl;
+    }
 
     public Integer getLocalCaptchaLength() { return localCaptchaLength; }
     public void setLocalCaptchaLength(Integer localCaptchaLength) { this.localCaptchaLength = localCaptchaLength; }

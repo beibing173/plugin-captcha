@@ -1,7 +1,7 @@
 ﻿(function(){
     'use strict';
     // 前端脚本版本：与服务端下发版本一起显示，用来一眼识别 CDN/浏览器缓存了旧登录页
-    var SCRIPT_VERSION='1.1.7';
+    var SCRIPT_VERSION='1.2.0';
     window.__captchaVersion=SCRIPT_VERSION;
     var config=null;
     var params=new URLSearchParams(location.search);
@@ -12,8 +12,13 @@
     var GEETEST_MAX_AGE_MS=60000;
     var GEETEST_FIELDS=['lot_number','captcha_output','pass_token','gen_time'];
     var submittedLots=[];      // 本页已提交的流水号（不含任何令牌），用于识别被恢复的旧凭证
+    var capToken=null;         // Cap 令牌：只保存在内存，提交前最后一刻才写入 cap-token 字段
+    var capOkAt=0;
+    var CAP_MAX_AGE_MS=540000; // Cap 质询默认 10 分钟，提前 1 分钟主动作废
+    var submittedCapTokens=[]; // 本页已提交令牌的短指纹（不存令牌明文）
     var submittingUntil=0;     // 提交窗口：期间不清字段，避免把正在序列化的表单清空
     var skipFlag=false;
+    var loadedScripts={};      // 已加载成功的外链脚本，组件重建时不再重复插入 script 标签
     function log(){var a=['[Captcha]'];for(var i=0;i<arguments.length;i++)a.push(arguments[i]);console.log.apply(console,a);}
     function q(name){return params.get(name);}
 
@@ -84,7 +89,8 @@
         var backend=(config&&config.pluginVersion)||'未知';
         ver.textContent='版本：服务端 '+backend+' / 前端脚本 '+SCRIPT_VERSION;
         if(backend!=='未知'&&backend!==SCRIPT_VERSION){
-            ver.textContent+='（不一致：CDN 或浏览器缓存了旧登录页，请刷新 CDN 后 Ctrl+F5）';
+            ver.textContent+='（不一致：CDN 或浏览器缓存了旧登录页，插件已自动带随机参数重新加载；'
+                +'若仍不一致请在 CDN 控制台刷新 /login 后 Ctrl+F5）';
         }
         box.appendChild(ver);
         w.parentElement.insertBefore(box,w);
@@ -156,6 +162,20 @@
                     });
                 }else{fail('极验脚本已加载但初始化接口缺失，点击重试');}
             },function(){fail('极验验证脚本加载失败（网络或 CSP 拦截），点击重试');});
+        }else if(config.provider==='cap'){
+            if(!config.capApiEndpoint){
+                fail('Cap 服务端地址未配置，请在插件设置里填写站点密钥端点');return;
+            }
+            loadScript(config.capWidgetScriptUrl||'https://cdn.jsdelivr.net/npm/cap-widget@0.1.71',
+                function(){
+                    w=document.getElementById('captcha-widget');if(!w)return;
+                    renderCapWidget(w);
+                    delete w.dataset.loading;delete w.dataset.rendering;
+                    log('cap widget rendered');
+                },function(){
+                    fail('Cap 验证组件脚本加载失败（jsDelivr 国内可能被拦截，'
+                        +'可在插件设置里改成自托管地址），点击重试');
+                });
         }else if(config.provider==='cloudflare'&&config.cloudflareSiteKey){
             loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',function(){
                 w=document.getElementById('captcha-widget');if(!w||!window.turnstile){
@@ -169,6 +189,24 @@
         }else{
             fail('验证配置不完整，请在插件设置里检查服务商与密钥');
         }
+    }
+    /** Cap 组件：<cap-widget> 求解 PoW 后给一次性令牌，只在内存里保存。 */
+    function renderCapWidget(w){
+        w.innerHTML='';
+        var el=document.createElement('cap-widget');
+        el.setAttribute('data-cap-api-endpoint',config.capApiEndpoint);
+        el.setAttribute('data-cap-hidden-field-name','cap-token');
+        el.style.cssText='display:block;max-width:400px;';
+        el.addEventListener('solve',function(e){
+            var t=e&&e.detail&&e.detail.token;
+            if(!t){log('cap SOLVE without token');return;}
+            // 组件会自动往 form 注入 cap-token；插件改为只在内存保留令牌，
+            // 提交前最后一刻再写入，避免登录失败后旧令牌被恢复并重复提交。
+            clearHidden();
+            capToken=t;capOkAt=Date.now();
+            log('cap SOLVE','len='+t.length);
+        });
+        w.appendChild(el);
     }
     function renderLocalCaptcha(w){
         w.innerHTML='';
@@ -203,10 +241,11 @@
     }
     /** 外链脚本失败/超时必须解除 loading 状态，否则验证框会永久空白。 */
     function loadScript(url,cb,onFail){
+        if(loadedScripts[url]==='1'){if(cb)cb();return;}
         var s=document.createElement('script');s.src=url;
         var done=false;
         var fail=function(){if(done)return;done=true;if(onFail)onFail();};
-        s.onload=function(){if(done)return;done=true;if(cb)cb();};
+        s.onload=function(){if(done)return;done=true;loadedScripts[url]='1';if(cb)cb();};
         s.onerror=function(){log('FAILED',url);fail();};
         setTimeout(function(){if(!done){log('TIMEOUT',url);fail();}},15000);
         document.head.appendChild(s);
@@ -228,6 +267,24 @@
         submittingUntil=Date.now()+3000;
         return true;
     }
+    /** 令牌短指纹，仅用于识别 DOM 里残留的是不是已消费过的那一份，不存明文。 */
+    function tokenFingerprint(t){return t.length+':'+t.slice(0,8)+':'+t.slice(-8);}
+    /** 提交前最后一刻把 Cap 令牌写进真正提交的表单。 */
+    function applyCapToken(form){
+        if(!capToken||!form||form===document.body)return false;
+        var el=form.querySelector('input[name="cap-token"]');
+        if(!el){
+            el=document.createElement('input');el.type='hidden';el.name='cap-token';
+            el.setAttribute('data-captcha-field','1');form.appendChild(el);
+        }
+        if(el.disabled)el.disabled=false;
+        el.value=capToken;
+        submittedCapTokens.push(tokenFingerprint(capToken));
+        submittingUntil=Date.now()+3000;
+        return true;
+    }
+    function consumeCap(){capToken=null;capOkAt=0;clearHidden(true);}
+    function capStale(){return capOkAt>0&&(Date.now()-capOkAt>CAP_MAX_AGE_MS);}
     function fieldLot(form){
         var el=form&&form.querySelector?form.querySelector('input[name="lot_number"]'):null;
         return el?el.value:'';
@@ -243,6 +300,7 @@
         var form=activeForm();
         if(!form)return true;
         if(config.provider==='geetest')return !!geetestResult&&!geetestStale();
+        if(config.provider==='cap')return !!capToken&&!capStale();
         if(config.provider==='cloudflare'){
             var el=form.querySelector('input[name="cf-turnstile-response"]');
             if(el&&el.value)return true;
@@ -279,7 +337,8 @@
      */
     function clearHidden(hard){
         var els=document.querySelectorAll('input[name="lot_number"],input[name="captcha_output"],'
-            +'input[name="pass_token"],input[name="gen_time"],input[name="cf-turnstile-response"]');
+            +'input[name="pass_token"],input[name="gen_time"],input[name="cf-turnstile-response"],'
+            +'input[name="cap-token"]');
         for(var i=0;i<els.length;i++){
             var el=els[i];
             if(el.getAttribute('data-captcha-field')==='1'){
@@ -293,6 +352,13 @@
     }
     function resetVerification(){
         clearHidden(true);
+        capToken=null;capOkAt=0;
+        if(config&&config.provider==='cap'){
+            // 移除旧组件，由 tryRender 重新创建，确保拿到全新的质询与令牌
+            var cw=document.getElementById('captcha-widget');
+            if(cw){cw.innerHTML='';delete cw.dataset.loading;
+                delete cw.dataset.rendering;delete cw.dataset.failed;}
+        }
         if(config&&config.provider==='geetest'&&geetestCaptcha){
             try{if(geetestCaptcha.reset)geetestCaptcha.reset();}catch(e){log('geetest reset failed',e);}
         }
@@ -354,6 +420,25 @@
                 setTimeout(consumeGeetest,1000);
                 return;
             }
+            if(config&&config.provider==='cap'){
+                var capStaleFlag=capStale();
+                var capField=form&&form.querySelector?form.querySelector('input[name="cap-token"]'):null;
+                var capReused=capField&&capField.value
+                    &&submittedCapTokens.indexOf(tokenFingerprint(capField.value))>=0;
+                if(!capToken||capStaleFlag||capReused){
+                    e.preventDefault();e.stopPropagation();
+                    clearHidden(true);resetVerification();
+                    showToast(capStaleFlag?'验证已失效，请重新完成人机验证':
+                        (capReused?'验证凭证已使用，请重新完成人机验证':'请先通过人机验证'));
+                    return;
+                }
+                if(!applyCapToken(form)){
+                    e.preventDefault();e.stopPropagation();
+                    showToast('无法写入验证参数，请刷新页面重试');return;
+                }
+                setTimeout(consumeCap,1000);
+                return;
+            }
             if(!isCaptchaVerified()){
                 e.preventDefault();
                 e.stopPropagation();
@@ -367,8 +452,24 @@
      * 提交窗口结束后，只要发现已提交过的流水号还残留在表单里就强制清掉。
      */
     function purgeStaleCredentials(){
-        if(!config||config.provider!=='geetest')return;
+        if(!config)return;
         if(Date.now()<submittingUntil)return;
+        if(config.provider==='cap'){
+            if(capToken&&capStale()){
+                log('expiring idle cap token');clearHidden(true);resetVerification();return;
+            }
+            if(submittedCapTokens.length===0)return;
+            var caps=document.querySelectorAll('input[name="cap-token"]');
+            for(var j=0;j<caps.length;j++){
+                if(caps[j].value&&submittedCapTokens.indexOf(tokenFingerprint(caps[j].value))>=0){
+                    log('purging used cap token left in DOM');
+                    clearHidden(true);resetVerification();
+                    showToast('验证凭证已使用，请重新完成人机验证');return;
+                }
+            }
+            return;
+        }
+        if(config.provider!=='geetest')return;
         // 登录页挂了很久没刷新：内存凭证早已超过 60 秒时效，主动作废并重置组件
         if(geetestResult&&geetestStale()){
             log('expiring idle geetest credential');
@@ -395,6 +496,44 @@
                 .forEach(function(k){u.searchParams.delete(k);});
             history.replaceState(null,'',u.pathname+u.search+u.hash);
         }catch(e){log('clean url failed',e);}
+    }
+    /** 带随机参数重载本页：URL 变了 CDN 必然回源，无需手动去控制台刷新。 */
+    function bustCache(){
+        try{
+            var u=new URL(location.href);
+            if(u.searchParams.has('_capBust'))return false;
+            ['captcha_error','captcha_fails','captcha_skip','captcha_reason','captcha_reset']
+                .forEach(function(k){u.searchParams.delete(k);});
+            u.searchParams.set('_capBust',String(Date.now()));
+            location.replace(u.toString());
+            return true;
+        }catch(e){log('cache bust failed',e);return false;}
+    }
+    /**
+     * 彻底解决 CDN 缓存旧登录页：/login 的 HTML（内联着本脚本）可能被 CDN 缓存，
+     * 页面里 __captchaConfig.pluginVersion 会跟着一起变旧，光靠页面内比对查不出来。
+     * 因此用独立探针端点拿服务端真实版本；不一致就自动绕缓存重载。
+     * 探针每次带随机参数且 no-store，CDN 不会缓存它。
+     */
+    function checkRuntimeVersion(){
+        if(typeof fetch!=='function')return;
+        try{
+            fetch('/captcha_version?t='+Date.now(),{cache:'no-store'})
+                .then(function(r){return r.ok?r.json():null;})
+                .then(function(d){
+                    if(!d||!d.version||d.version===SCRIPT_VERSION)return;
+                    log('runtime version mismatch server='+d.version+' script='+SCRIPT_VERSION
+                        +' - bypassing CDN cache');
+                    bustCache();
+                }).catch(function(){});
+        }catch(e){}
+    }
+    /** 页面内快速比对：配置与脚本来自不同注入片段时可立即发现错配。 */
+    function autoRefreshIfVersionMismatch(){
+        var backend=config&&config.pluginVersion;
+        if(!backend||backend===SCRIPT_VERSION)return false;
+        log('inline version mismatch backend='+backend+' script='+SCRIPT_VERSION);
+        return bustCache();
     }
     /** 验证失败重定向回来：按服务商给出准确原因，并重置一次性凭证。 */
     function handleErrorRedirect(){
@@ -432,6 +571,9 @@
     }
     if(window.__captchaConfig){config=window.__captchaConfig;log('cfg',JSON.stringify(config));}
     else{log('FATAL:no cfg');return;}
+    // 版本错配说明 CDN/浏览器给了旧页面，先自动绕缓存重载，不再往下执行旧逻辑
+    if(autoRefreshIfVersionMismatch())return;
+    checkRuntimeVersion();
     setInterval(function(){tryRender();bindFormGuard();purgeStaleCredentials();showSkipButton();},600);
     new MutationObserver(function(){tryRender();bindFormGuard();showSkipButton();})
         .observe(document.documentElement,{childList:true,subtree:true});
