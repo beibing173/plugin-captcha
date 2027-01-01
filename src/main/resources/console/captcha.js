@@ -3,8 +3,18 @@
     var config=null;
     var params=new URLSearchParams(location.search);
     var skipped=false;
+    var geetestCaptcha=null;   // 极验 v4 组件实例，用于失败后 reset
+    var geetestOkAt=0;         // 本次验证成功时间
+    var geetestConsumed=false; // 该凭证是否已提交过（极验凭证一次性）
+    var GEETEST_MAX_AGE_MS=120000;
     function log(){var a=['[Captcha]'];for(var i=0;i<arguments.length;i++)a.push(arguments[i]);console.log.apply(console,a);}
     function q(name){return params.get(name);}
+
+    /** 始终定位真正承载账号密码的表单，避免把隐藏字段插到页面上第一个 form。 */
+    function activeForm(){
+        var a=anchorInput();
+        return (a&&a.closest('form'))||document.querySelector('form')||document.body;
+    }
 
     function pwInputs(){
         var inputs=document.querySelectorAll('input[type="password"]');
@@ -82,6 +92,7 @@
                     window.initGeetest4({captchaId:config.geetestId,product:'float'},function(c){
                         w=document.getElementById('captcha-widget');if(!w)return;
                         c.appendTo('#captcha-widget');
+                        geetestCaptcha=c;
                         c.onReady(function(){
                             w=document.getElementById('captcha-widget');
                             if(w){delete w.dataset.loading;delete w.dataset.rendering;}
@@ -93,6 +104,8 @@
                         });
                         c.onSuccess(function(){
                             var v=c.getValidate();
+                            geetestOkAt=Date.now();
+                            geetestConsumed=false;
                             setHidden(['lot_number','captcha_output','pass_token','gen_time'],v);
                             log('geetest SUCCESS');
                         });
@@ -155,7 +168,7 @@
         document.head.appendChild(s);
     }
     function setHidden(keys,vals){
-        var form=document.querySelector('form')||document.body;
+        var form=activeForm();
         keys.forEach(function(k){
             var el=form.querySelector('input[name="'+k+'"]');
             if(!el){el=document.createElement('input');el.type='hidden';el.name=k;form.appendChild(el);}
@@ -165,7 +178,7 @@
     function isCaptchaVerified(){
         if(skipped)return true;
         if(!config||!config.enabled)return true;
-        var form=document.querySelector('form');
+        var form=activeForm();
         if(!form)return true;
         if(config.provider==='geetest'){
             var lot=form.querySelector('input[name="lot_number"]');
@@ -203,6 +216,31 @@
         setTimeout(function(){toast.style.opacity='0';toast.style.transition='opacity .3s ease';
             setTimeout(function(){if(toast.parentNode)toast.remove();},300);},2500);
     }
+    /** 清空一次性凭证，并让第三方组件回到未验证状态。 */
+    function clearHidden(){
+        var form=activeForm();
+        ['lot_number','captcha_output','pass_token','gen_time','cf-turnstile-response'].forEach(function(k){
+            var el=form.querySelector('input[name="'+k+'"]');
+            if(el)el.value='';
+        });
+        geetestOkAt=0;geetestConsumed=false;
+    }
+    function resetVerification(){
+        clearHidden();
+        if(config&&config.provider==='geetest'&&geetestCaptcha){
+            try{if(geetestCaptcha.reset)geetestCaptcha.reset();}catch(e){log('geetest reset failed',e);}
+        }
+        if(config&&config.provider==='cloudflare'&&window.turnstile){
+            var w=document.getElementById('captcha-widget');
+            try{if(w&&window.turnstile.reset)window.turnstile.reset(w);}catch(e){log('turnstile reset failed',e);}
+        }
+    }
+    /** 极验凭证是一次性的，且有时效；提交过或放太久都必须重新验证。 */
+    function geetestStale(){
+        if(!config||config.provider!=='geetest')return false;
+        if(geetestConsumed)return true;
+        return geetestOkAt>0&&(Date.now()-geetestOkAt>GEETEST_MAX_AGE_MS);
+    }
     /** 管理员开启应急放行后，达到失败阈值会出现这里的跳过按钮。 */
     function showSkipButton(){
         if(!config||!config.enabled||!config.allowSkip||skipped)return;
@@ -215,41 +253,59 @@
             +'background:#fff;color:#555;cursor:pointer;font-size:13px;';
         btn.onclick=function(){
             skipped=true;
-            var form=document.querySelector('form');
+            var form=activeForm();
             if(form&&form.requestSubmit)form.requestSubmit();
             else if(form)form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));
         };
         w.appendChild(btn);
     }
     function bindFormGuard(){
-        var form=document.querySelector('form');
-        if(!form)return;
+        var form=activeForm();
+        if(!form||form===document.body)return;
         if(form.dataset.captchaGuarded==='1')return;
         form.dataset.captchaGuarded='1';
         form.addEventListener('submit',function(e){
+            if(skipped)return;
+            if(geetestStale()){
+                e.preventDefault();e.stopPropagation();
+                resetVerification();
+                showToast('验证已失效，请重新完成人机验证');
+                return;
+            }
             if(!isCaptchaVerified()){
                 e.preventDefault();
                 e.stopPropagation();
                 showToast('请先通过人机验证');
+                return;
             }
+            // 本次提交会消费极验凭证，防止同页重复提交使用旧凭证
+            if(config&&config.provider==='geetest')geetestConsumed=true;
         },true);
         log('form guard bound');
     }
-    /** 验证失败重定向回来：给出明确原因，并主动刷新一次性验证码。 */
+    /** 验证失败重定向回来：按服务商给出准确原因，并重置一次性凭证。 */
     function handleErrorRedirect(){
         if(q('captcha_error')!=='1')return;
         var fails=q('captcha_fails')||'';
-        var msg='人机验证未通过'+(fails?'（连续失败 '+fails+' 次）':'')+'，已自动刷新验证码，请重新输入。';
+        var head='人机验证未通过'+(fails?'（连续失败 '+fails+' 次）':'');
+        var local=!config||config.provider==='local';
+        var msg;
+        if(local)msg=head+'，已自动刷新验证码，请重新输入。';
+        else msg=head+'，服务端二次校验未通过，已重置验证，请重新完成验证。';
         if(config&&config.allowSkip&&config.skipAfterFailures){
             msg+=' 连续失败 '+config.skipAfterFailures+' 次后可使用「跳过人机验证」。';
         }
+        if(!local)resetVerification();
         showNotice(msg);
         setTimeout(function(){
-            var w=document.getElementById('captcha-widget');
-            if(w&&w.refreshCaptcha)w.refreshCaptcha();
-            else{
-                var img=document.querySelector('#captcha-widget img');
-                if(img)img.src=(config&&config.captchaImageUrl||'/captcha_image')+'?t='+Date.now();
+            // 只有本地图形验证码需要刷新图片；第三方组件内部也有 img，绝不能误改
+            if(local){
+                var w=document.getElementById('captcha-widget');
+                if(w&&w.refreshCaptcha)w.refreshCaptcha();
+                else{
+                    var img=document.querySelector('#captcha-widget img');
+                    if(img)img.src=(config&&config.captchaImageUrl||'/captcha_image')+'?t='+Date.now();
+                }
             }
             showSkipButton();
         },350);

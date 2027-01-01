@@ -15,7 +15,7 @@ Turnstile。要求 Halo 2.20.0 或更高版本、Java 21。
 
 ## 版本
 
-当前稳定版 **v1.1.0**（要求 Halo 2.20.0+、Java 21）。安装包与历史版本见
+当前稳定版 **v1.1.1**（要求 Halo 2.20.0+、Java 21）。安装包与历史版本见
 [Releases](https://github.com/beibing173/plugin-captcha/releases)。
 
 ## 安装
@@ -31,6 +31,21 @@ Turnstile。要求 Halo 2.20.0 或更高版本、Java 21。
 需要用到时再到“人机验证设置”里手动打开。
 
 ## 更新日志
+
+### v1.1.1
+
+修复极验（Geetest）显示「验证通过」却仍提示「人机验证未通过」：
+
+- 隐藏字段统一写入真正承载账号密码的表单，不再可能插到页面上第一个 form。
+- 验证失败后清空一次性凭证并重置极验组件，文案按服务商区分；不再误刷第三方组件内部图片。
+- 极验服务端按官方 4.0 响应判定规范重写：检查 `status`、处理 `status=error`、
+  拒绝 `bypass status` 主动放行；去掉多余请求参数，并校验 Captcha ID 格式与 `gen_time`。
+- 日志现在能区分「收不到字段」「密钥未配置」「ID 格式不对（3.0 与 4.0 不通用）」
+  「极验返回 fail + reason」「请求级错误 code」「网络错误」，便于直接定位原因。
+
+> 本插件对接的是**极验行为验证第四代 4.0**（`gt4.js` + `gcaptcha4.geetest.com/validate`），
+> 已是官方最新一代。第三代 3.0 是独立产品，其 Captcha ID / Key 与 4.0 **不通用**，
+> 官方明确不支持兼容参数和 API，需在极验后台 4.0 产品下重新获取。
 
 ### v1.1.0
 
@@ -92,7 +107,7 @@ gradle/wrapper/      可复现的 Gradle Wrapper
 | 允许连续失败后跳过验证 | 应急放行开关，默认关闭；开启后达到失败阈值会出现「跳过人机验证」按钮 |
 | 连续失败多少次后允许跳过 | 默认 3 次，范围 1~20 |
 | 跳过凭证有效期 | 默认 10 分钟，范围 1~60；凭证为绑定客户端的 HttpOnly 签名 Cookie |
-| Geetest ID / Key | Geetest 后台提供的服务端配置 |
+| Geetest ID / Key | **必须是极验行为验证第四代 4.0** 的 Captcha ID / Key；第三代 3.0 不通用 |
 | Cloudflare Site Key / Secret Key | Turnstile Widget 配置 |
 | 图片宽度 / 高度 | 本地验证码图片尺寸，默认 130 × 48 |
 
@@ -115,6 +130,7 @@ gradle/wrapper/      可复现的 Gradle Wrapper
 | 现象 | 处理 |
 | --- | --- |
 | 验证框不显示 | 页面会显示具体原因；极验 / Turnstile 多为网络或 CSP 拦截脚本，也可检查是否填了 Captcha ID / Site Key |
+| 极验显示「验证通过」却提示未通过 | 绿色通过是前端组件给的，还需服务端二次校验。看 Halo 日志 `Geetest secondary validation failed: reason=...`；`pass_token used` 是凭证重复消费，`sign_token` 相关多为 Captcha Key 不对（确认是 4.0 的 Key） |
 | 验证码图片加载失败 | 多为图片请求被限流，点击图片或刷新按钮重试 |
 | 反复验证失败 | 现在失败后会自动刷新图片；若仍持续失败，开启应急放行或临时关闭总开关 |
 | 配置异常进不了后台 | 插件会放行并写错误日志，登录后台后在设置里排查或停用插件 |

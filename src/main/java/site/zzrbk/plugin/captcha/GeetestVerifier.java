@@ -36,7 +36,10 @@ public class GeetestVerifier implements CaptchaVerifier {
             String genTime = formData.getFirst("gen_time");
 
             if (lotNumber == null || captchaOutput == null || passToken == null || genTime == null) {
-                log.warn("Geetest: missing form fields");
+                // 前端显示「验证通过」但服务端收不到字段，多半是隐藏字段插到了别的 form。
+                log.warn("Geetest: missing form fields (lot_number={}, captcha_output={}, "
+                                + "pass_token={}, gen_time={}) - check captcha.js form anchor",
+                        lotNumber != null, captchaOutput != null, passToken != null, genTime != null);
                 return Mono.just(false);
             }
 
@@ -45,7 +48,25 @@ public class GeetestVerifier implements CaptchaVerifier {
 
             if (captchaId == null || captchaKey == null
                     || captchaId.isBlank() || captchaKey.isBlank()) {
-                log.warn("Geetest: missing captcha id or key");
+                log.error("Geetest: captcha id or key not configured (id set={}, key set={}) "
+                                + "- re-check 极验后台 Captcha ID / Captcha Key in plugin settings",
+                        captchaId != null && !captchaId.isBlank(),
+                        captchaKey != null && !captchaKey.isBlank());
+                return Mono.just(false);
+            }
+
+            // 极验行为验证第四代 4.0 的 Captcha ID 为 32 位十六进制串。
+            // 第三代 3.0 是独立产品，ID/Key 与 4.0 不通用，官方明确不支持兼容参数和 API。
+            if (!validCaptchaId(captchaId)) {
+                log.error("Geetest: captcha id format invalid (length={}). 本插件只对接极验行为验证"
+                                + "第四代 4.0；第三代 3.0 的 Captcha ID/Key 不能直接使用，"
+                                + "请在极验后台 4.0 产品下重新获取。",
+                        captchaId.length());
+                return Mono.just(false);
+            }
+
+            if (!genTime.chars().allMatch(Character::isDigit)) {
+                log.warn("Geetest: illegal gen_time from client (not a numeric unix timestamp)");
                 return Mono.just(false);
             }
 
@@ -56,8 +77,7 @@ public class GeetestVerifier implements CaptchaVerifier {
                     + "&captcha_output=" + enc(captchaOutput)
                     + "&pass_token=" + enc(passToken)
                     + "&gen_time=" + enc(genTime)
-                    + "&sign_token=" + enc(signToken)
-                    + "&captcha_id=" + enc(captchaId);
+                    + "&sign_token=" + enc(signToken);
 
             return WebClient.create()
                     .post()
@@ -69,22 +89,65 @@ public class GeetestVerifier implements CaptchaVerifier {
                     .timeout(Duration.ofSeconds(10))
                     .map(this::parseResponse)
                     .onErrorResume(e -> {
-                        log.error("Geetest API error", e);
+                        log.error("Geetest API error (network/timeout/http status): {}", e.toString());
                         return Mono.just(false);
                     });
         });
     }
 
+    /**
+     * 按极验 4.0 官方「响应判定」规范：只有 status=success 且 result=success
+     * 且 reason 不是 bypass status 才算正常通过；status=error 是参数/请求级错误。
+     * 日志只记录结果码与原因，绝不记录挑战令牌或完整响应。
+     */
     Boolean parseResponse(String body) {
         try {
             JsonNode node = objectMapper.readTree(body);
+            String status = node.path("status").asText("");
             String result = node.path("result").asText("");
-            boolean success = "success".equals(result);
-            log.debug("Geetest verification completed: success={}", success);
-            return success;
+            String reason = node.path("reason").asText("");
+
+            if ("error".equals(status)) {
+                log.error("Geetest: request-level error: code={}, msg={} (check captcha id/key "
+                                + "and gen_time)",
+                        node.path("code").asText(""), node.path("msg").asText(""));
+                return false;
+            }
+
+            if (!"success".equals(status) || !"success".equals(result)) {
+                log.warn("Geetest secondary validation failed: status={}, result={}, reason={}",
+                        status, result, reason);
+                return false;
+            }
+
+            if ("bypass status".equals(reason)) {
+                // 极验主动放行（多见于其服务异常）。登录属高风险动作，保守拒绝并给出明确日志，
+                // 管理员可开启应急放行或临时切换服务商。
+                log.warn("Geetest active bypass (bypass status) - rejected for login; "
+                        + "enable emergency skip or switch provider if this persists");
+                return false;
+            }
+
+            log.debug("Geetest secondary validation success");
+            return true;
         } catch (Exception e) {
-            log.error("Geetest parse error", e);
+            log.error("Geetest response parse error", e);
             return false;
+        }
+    }
+
+    /** 第四代 4.0 的 Captcha ID 固定为 32 位十六进制串。 */
+    static boolean validCaptchaId(String id) {
+        return id != null && id.matches("(?i)[0-9a-f]{32}");
+    }
+
+    /** 供测试与排障使用：只取失败原因，不含任何令牌。 */
+    String failureReason(String body) {
+        try {
+            JsonNode node = objectMapper.readTree(body);
+            return node.path("reason").asText("");
+        } catch (Exception e) {
+            return "";
         }
     }
 

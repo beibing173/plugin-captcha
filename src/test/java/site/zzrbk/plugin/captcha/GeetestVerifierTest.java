@@ -14,10 +14,58 @@ class GeetestVerifierTest {
     void doesNotLogCompleteProviderResponse(CapturedOutput output) {
         GeetestVerifier verifier = new GeetestVerifier();
         String sensitiveValue = "sensitive-lot-number";
-        String response = "{\"result\":\"success\",\"captcha_args\":{\"lot_number\":\""
+        String response = "{\"status\":\"success\",\"result\":\"success\","
+            + "\"captcha_args\":{\"lot_number\":\""
             + sensitiveValue + "\"}}";
 
         assertThat(verifier.parseResponse(response)).isTrue();
         assertThat(output.getAll()).doesNotContain(sensitiveValue);
+    }
+
+    @Test
+    void logsFailureReasonButNeverTokens(CapturedOutput output) {
+        GeetestVerifier verifier = new GeetestVerifier();
+        String response = "{\"status\":\"success\",\"result\":\"fail\",\"reason\":\"pass_token used\","
+            + "\"captcha_args\":{\"pass_token\":\"secret-pass-token\"}}";
+
+        assertThat(verifier.parseResponse(response)).isFalse();
+        assertThat(output.getAll()).contains("pass_token used");
+        assertThat(output.getAll()).doesNotContain("secret-pass-token");
+    }
+
+    @Test
+    void extractsFailureReason() {
+        GeetestVerifier verifier = new GeetestVerifier();
+        assertThat(verifier.failureReason("{\"result\":\"fail\",\"reason\":\"sign_token invalid\"}"))
+            .isEqualTo("sign_token invalid");
+        assertThat(verifier.failureReason("not json")).isEmpty();
+    }
+
+    @Test
+    void rejectsMalformedResponse() {
+        GeetestVerifier verifier = new GeetestVerifier();
+        assertThat(verifier.parseResponse("not json")).isFalse();
+    }
+
+    @Test
+    void followsOfficialResponseRules() {
+        GeetestVerifier verifier = new GeetestVerifier();
+        // 官方：status=error 是请求级错误，即便 result 字段缺失也不能算通过
+        assertThat(verifier.parseResponse("{\"status\":\"error\",\"code\":\"-50005\","
+            + "\"msg\":\"illegal gen_time\"}")).isFalse();
+        // 官方：极验主动放行不等于正常验证通过
+        assertThat(verifier.parseResponse("{\"status\":\"success\",\"result\":\"success\","
+            + "\"reason\":\"bypass status\"}")).isFalse();
+        // 缺少 status 的异常响应不能判为通过
+        assertThat(verifier.parseResponse("{\"result\":\"success\"}")).isFalse();
+    }
+
+    @Test
+    void validatesCaptchaIdFormat() {
+        assertThat(GeetestVerifier.validCaptchaId("0123456789abcdef0123456789abcdef")).isTrue();
+        assertThat(GeetestVerifier.validCaptchaId("ABCDEF0123456789ABCDEF0123456789")).isTrue();
+        assertThat(GeetestVerifier.validCaptchaId("")).isFalse();
+        assertThat(GeetestVerifier.validCaptchaId("too-short")).isFalse();
+        assertThat(GeetestVerifier.validCaptchaId(null)).isFalse();
     }
 }
