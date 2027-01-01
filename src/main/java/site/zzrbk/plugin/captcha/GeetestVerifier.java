@@ -15,6 +15,8 @@ import javax.crypto.spec.SecretKeySpec;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Component
 public class GeetestVerifier implements CaptchaVerifier {
@@ -22,6 +24,10 @@ public class GeetestVerifier implements CaptchaVerifier {
     private static final Logger log = LoggerFactory.getLogger(GeetestVerifier.class);
 
     private final ObjectMapper objectMapper = new ObjectMapper();
+
+    /** 最近见过的 lot_number，用于识别同一凭证被重复提交（pass_token 一次性）。 */
+    private static final Map<String, Long> SEEN_LOT_NUMBERS = new ConcurrentHashMap<>();
+    private static final long LOT_NUMBER_TTL_MS = Duration.ofMinutes(10).toMillis();
 
     @Override
     public boolean supports(CaptchaProvider provider) {
@@ -84,6 +90,25 @@ public class GeetestVerifier implements CaptchaVerifier {
                 diagnostic(exchange, "gen_time 不是数字时间戳（极验凭证可能被篡改或前端版本不匹配）");
                 return Mono.just(false);
             }
+
+            long now = System.currentTimeMillis();
+            if (SEEN_LOT_NUMBERS.size() > 2000) {
+                SEEN_LOT_NUMBERS.entrySet().removeIf(e -> now - e.getValue() > LOT_NUMBER_TTL_MS);
+            }
+            Long firstSeen = SEEN_LOT_NUMBERS.putIfAbsent(lotNumber, now);
+            if (firstSeen != null) {
+                long ageSec = (now - firstSeen) / 1000;
+                log.warn("Geetest: duplicate lot_number submitted (first seen {}s ago) "
+                        + "- pass_token is single-use, this request cannot succeed", ageSec);
+                diagnostic(exchange, "同一份极验凭证被重复提交（距上次 " + ageSec
+                        + " 秒）；极验 pass_token 一次性，重复提交必然失败。请刷新登录页重新完成验证");
+                return Mono.just(false);
+            }
+            // 只记录长度与时间戳，绝不记录任何令牌明文，便于判断是否字段被截断/错配
+            log.info("Geetest fingerprint: lot_len={}, out_len={}, pass_len={}, gen_time={}, "
+                            + "id_len={}, key_len={}",
+                    lotNumber.length(), captchaOutput.length(), passToken.length(), genTime,
+                    captchaId.length(), captchaKey.length());
 
             String signToken = hmacSha256(lotNumber, captchaKey);
 
@@ -189,8 +214,27 @@ public class GeetestVerifier implements CaptchaVerifier {
                         + "（通常是 Captcha ID/Key 不匹配或节点不允许访问）";
             }
             if ("fail".equals(result)) {
-                return "极验二次校验未通过：" + (reason.isEmpty() ? "未提供原因" : reason)
-                        + "（常见：pass_token used / sign_token 校验失败 / 凭证过期）";
+                String r = reason.toLowerCase();
+                if (r.contains("pass_token") && r.contains("used")) {
+                    return "极验返回 pass_token used：同一凭证已被二次校验消费过（重复提交）。"
+                            + "请刷新登录页重新完成验证，不要连续点击登录按钮";
+                }
+                if (r.contains("pass_token") && (r.contains("error") || r.contains("invalid"))) {
+                    return "极验返回 " + reason + "：pass_token 与 lot_number 不配套、被改写或已被使用，"
+                            + "通常是同一验证结果被提交多次、页面残留旧凭证或前端组件未重置。"
+                            + "请刷新登录页重新验证（本次升级已重写凭证生命周期）";
+                }
+                if (r.contains("expire") || r.contains("timeout")) {
+                    return "极验返回 " + reason + "：凭证已过期，请刷新登录页后尽快完成验证并提交";
+                }
+                if (r.contains("sign_token")) {
+                    return "极验返回 " + reason + "：服务端签名校验失败，"
+                            + "多为 Captcha Key 与 Captcha ID 不匹配，或控制台重置过 Key";
+                }
+                if (r.contains("lot_number")) {
+                    return "极验返回 " + reason + "：流水号异常或不匹配，请刷新登录页重新验证";
+                }
+                return "极验二次校验未通过：" + (reason.isEmpty() ? "未提供原因" : reason);
             }
             if ("success".equals(result) && "bypass status".equals(reason)) {
                 return "极验主动放行（bypass status），插件按安全策略未放行，请开启应急放行或切换服务商";

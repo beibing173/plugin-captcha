@@ -90,6 +90,31 @@ class GeetestVerifierTest {
     }
 
     @Test
+    void diagnosesPassTokenErrorPrecisely() {
+        String result = GeetestVerifier.diagnose("{\"status\":\"success\",\"result\":\"fail\","
+            + "\"reason\":\"pass_token error\"}");
+        assertThat(result).contains("pass_token error")
+            .contains("不配套")
+            .contains("刷新登录页");
+    }
+
+    @Test
+    void diagnosesExpiredAndSignTokenFailures() {
+        assertThat(GeetestVerifier.diagnose("{\"status\":\"success\",\"result\":\"fail\","
+            + "\"reason\":\"pass_token expire\"}")).contains("凭证已过期");
+        assertThat(GeetestVerifier.diagnose("{\"status\":\"success\",\"result\":\"fail\","
+            + "\"reason\":\"sign_token invalid\"}")).contains("Captcha Key");
+        assertThat(GeetestVerifier.diagnose("{\"status\":\"success\",\"result\":\"fail\","
+            + "\"reason\":\"lot_number not match\"}")).contains("流水号");
+    }
+
+    @Test
+    void diagnosesBypassStatus() {
+        assertThat(GeetestVerifier.diagnose("{\"status\":\"success\",\"result\":\"success\","
+            + "\"reason\":\"bypass status\"}")).contains("主动放行");
+    }
+
+    @Test
     void diagnosisNeverLeaksCaptchaArgs() {
         String secret = "secret-pass-token-xyz";
         String result = GeetestVerifier.diagnose("{\"status\":\"success\",\"result\":\"fail\","
