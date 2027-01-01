@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
@@ -42,6 +43,9 @@ public class GeetestVerifier implements CaptchaVerifier {
                                 + "- 极验4.0依赖插件注入隐藏字段，请确认已升级到 1.1.1+",
                         lotNumber != null, captchaOutput != null, passToken != null, genTime != null,
                         formData.keySet());
+                diagnostic(exchange, "登录请求中没有极验参数（lot_number 等隐藏字段未提交，"
+                        + "或提交到了别的表单）；服务端实际收到："
+                        + abbreviate(formData.keySet().toString(), 120));
                 return Mono.just(false);
             }
 
@@ -63,21 +67,21 @@ public class GeetestVerifier implements CaptchaVerifier {
                                 + "- re-check 极验后台 Captcha ID / Captcha Key in plugin settings",
                         captchaId != null && !captchaId.isBlank(),
                         captchaKey != null && !captchaKey.isBlank());
+                diagnostic(exchange, "极验 Captcha ID 或 Captcha Key 未配置（请在插件设置里检查）");
                 return Mono.just(false);
             }
 
-            // 极验行为验证第四代 4.0 的 Captcha ID 为 32 位十六进制串。
-            // 第三代 3.0 是独立产品，ID/Key 与 4.0 不通用，官方明确不支持兼容参数和 API。
+            // 4.0 常见 ID 是 32 位十六进制，但不同控制台/场景的 ID 格式未必一致。
+            // 只做提示，绝不据此拒绝——格式是否正确由极验 /validate 接口判定。
             if (!validCaptchaId(captchaId)) {
-                log.error("Geetest: captcha id format invalid (length={}). 本插件只对接极验行为验证"
-                                + "第四代 4.0；第三代 3.0 的 Captcha ID/Key 不能直接使用，"
-                                + "请在极验后台 4.0 产品下重新获取。",
+                log.warn("Geetest: captcha id is not a 32-char hex string (length={}); "
+                                + "continuing to /validate for authoritative result",
                         captchaId.length());
-                return Mono.just(false);
             }
 
             if (!genTime.chars().allMatch(Character::isDigit)) {
                 log.warn("Geetest: illegal gen_time from client (not a numeric unix timestamp)");
+                diagnostic(exchange, "gen_time 不是数字时间戳（极验凭证可能被篡改或前端版本不匹配）");
                 return Mono.just(false);
             }
 
@@ -98,12 +102,34 @@ public class GeetestVerifier implements CaptchaVerifier {
                     .retrieve()
                     .bodyToMono(String.class)
                     .timeout(Duration.ofSeconds(10))
-                    .map(this::parseResponse)
+                    .map(responseBody -> {
+                        boolean ok = parseResponse(responseBody);
+                        if (!ok) {
+                            diagnostic(exchange, diagnose(responseBody));
+                        }
+                        return ok;
+                    })
                     .onErrorResume(e -> {
                         log.error("Geetest API error (network/timeout/http status): {}", e.toString());
+                        if (e instanceof WebClientResponseException wre) {
+                            String responseText = abbreviate(wre.getResponseBodyAsString(), 80);
+                            // 403/410 常见于 Captcha ID 无效或服务器所在地区/节点不被允许访问极验，
+                            // 这类响应不是 JSON，必须在 HTTP 层就解释清楚。
+                            diagnostic(exchange, "极验接口返回 HTTP " + wre.getStatusCode().value()
+                                    + (responseText.isEmpty() ? "" : "（" + responseText + "）")
+                                    + "；常见原因：Captcha ID 无效、服务器所在地区/节点不被允许访问极验。"
+                                    + "注意浏览器开代理不影响 Halo 服务器发出的这个请求");
+                        } else {
+                            diagnostic(exchange, "无法连通极验服务（网络/超时）："
+                                    + e.getClass().getSimpleName() + ": " + abbreviate(e.getMessage(), 100)
+                                    + "；注意浏览器开代理不影响 Halo 服务器发出的这个请求");
+                        }
                         return Mono.just(false);
                     });
-        }).defaultIfEmpty(false);
+        }).switchIfEmpty(Mono.fromSupplier(() -> {
+            diagnostic(exchange, "登录表单数据为空，插件无法读取极验参数");
+            return false;
+        }));
     }
 
     /**
@@ -147,7 +173,48 @@ public class GeetestVerifier implements CaptchaVerifier {
         }
     }
 
-    /** 第四代 4.0 的 Captcha ID 固定为 32 位十六进制串。 */
+    /**
+     * 把极验的原始响应翻译成管理员能看懂的一句话，回显到登录页。
+     * 只取 status/result/reason/code/msg，绝不输出 captcha_args 或任何令牌。
+     */
+    static String diagnose(String body) {
+        try {
+            JsonNode node = new ObjectMapper().readTree(body);
+            String status = node.path("status").asText("");
+            String result = node.path("result").asText("");
+            String reason = node.path("reason").asText("");
+            if ("error".equals(status)) {
+                return "极验返回请求级错误：code=" + node.path("code").asText("")
+                        + "，msg=" + node.path("msg").asText("")
+                        + "（通常是 Captcha ID/Key 不匹配或节点不允许访问）";
+            }
+            if ("fail".equals(result)) {
+                return "极验二次校验未通过：" + (reason.isEmpty() ? "未提供原因" : reason)
+                        + "（常见：pass_token used / sign_token 校验失败 / 凭证过期）";
+            }
+            if ("success".equals(result) && "bypass status".equals(reason)) {
+                return "极验主动放行（bypass status），插件按安全策略未放行，请开启应急放行或切换服务商";
+            }
+            return "极验响应结构异常：status=" + (status.isEmpty() ? "缺失" : status)
+                    + "，result=" + (result.isEmpty() ? "缺失" : result);
+        } catch (Exception e) {
+            return "极验响应不是有效 JSON（可能被网络节点/代理拦截，例如 410 unsupported node）";
+        }
+    }
+
+    /** 把服务端精确原因写入 exchange，由 reject() 回显到登录页。 */
+    private static void diagnostic(ServerWebExchange exchange, String message) {
+        exchange.getAttributes().put(CaptchaWebFilter.DIAGNOSTIC_KEY, message);
+    }
+
+    private static String abbreviate(String value, int max) {
+        if (value == null) {
+            return "";
+        }
+        return value.length() <= max ? value : value.substring(0, max) + "...";
+    }
+
+    /** 常见的 4.0 Captcha ID 格式，仅用于提示，绝不作为校验门槛。 */
     static boolean validCaptchaId(String id) {
         return id != null && id.matches("(?i)[0-9a-f]{32}");
     }

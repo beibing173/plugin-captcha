@@ -23,6 +23,7 @@ import run.halo.app.plugin.ReactiveSettingFetcher;
 import run.halo.app.security.AdditionalWebFilter;
 
 import java.net.URI;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -38,6 +39,9 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
 
     private static final Logger log = LoggerFactory.getLogger(CaptchaWebFilter.class);
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+
+    /** verifier 把精确失败原因写进 exchange，reject() 回显到登录页，避免必须翻服务器日志。 */
+    public static final String DIAGNOSTIC_KEY = "pluginCaptcha.failureReason";
 
     private final ReactiveSettingFetcher settingFetcher;
     private final List<CaptchaVerifier> verifiers;
@@ -346,6 +350,13 @@ public class CaptchaWebFilter implements AdditionalWebFilter {
         String location = target + "?captcha_error=1&captcha_fails=" + fails;
         if (ticketIssued) {
             location += "&captcha_skip=1";
+        }
+        Object reason = exchange.getAttributes().get(DIAGNOSTIC_KEY);
+        if (reason instanceof String text && !text.isBlank()) {
+            if (text.length() > 180) {
+                text = text.substring(0, 180) + "...";
+            }
+            location += "&captcha_reason=" + URLEncoder.encode(text, StandardCharsets.UTF_8);
         }
         response.setStatusCode(HttpStatus.FOUND);
         response.getHeaders().setLocation(URI.create(location));

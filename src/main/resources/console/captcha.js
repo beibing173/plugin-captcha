@@ -12,8 +12,15 @@
 
     /** 始终定位真正承载账号密码的表单，避免把隐藏字段插到页面上第一个 form。 */
     function activeForm(){
+        var forms=document.querySelectorAll('form');
+        // 最可信的登录表单：同时含有密码框与账号/邮箱输入框
+        for(var i=0;i<forms.length;i++){
+            var f=forms[i];
+            if(f.querySelector('input[type="password"],input[name="plainPassword"],input[name="password"]')
+                &&f.querySelector('input[name="username"],input[name="email"],input[type="text"],input[type="email"]'))return f;
+        }
         var a=anchorInput();
-        return (a&&a.closest('form'))||document.querySelector('form')||document.body;
+        return (a&&a.closest('form'))||forms[0]||document.body;
     }
 
     function pwInputs(){
@@ -50,6 +57,22 @@
         var n=document.createElement('div');n.id='captcha-notice';n.textContent=msg;
         n.style.cssText='margin:0 0 8px 0;padding:8px 10px;border-radius:4px;background:#fff3f3;color:#c0392b;font-size:13px;line-height:1.6;max-width:400px;';
         w.parentElement.insertBefore(n,w);
+    }
+    /** 服务端精确原因单独成块，方便截图/复制给开发者排查。 */
+    function showDiagnostic(reason){
+        var w=document.getElementById('captcha-widget');
+        if(!w||!w.parentElement)return;
+        var old=document.getElementById('captcha-diagnostic');if(old)old.remove();
+        var box=document.createElement('div');box.id='captcha-diagnostic';
+        box.style.cssText='margin:0 0 8px 0;padding:8px 10px;border:1px solid #e3c07b;'
+            +'border-radius:4px;background:#fffbf0;color:#8a5a00;font-size:12px;line-height:1.6;'
+            +'max-width:400px;word-break:break-all;user-select:text;';
+        var title=document.createElement('div');title.textContent='【排障信息】请把这段内容发给插件作者：';
+        title.style.cssText='font-weight:600;margin-bottom:4px;';
+        var text=document.createElement('div');text.textContent=reason;
+        text.style.cssText='font-family:monospace;';
+        box.appendChild(title);box.appendChild(text);
+        w.parentElement.insertBefore(box,w);
     }
     function resetWidget(w,msg){
         if(!w)return;
@@ -287,16 +310,19 @@
     function handleErrorRedirect(){
         if(q('captcha_error')!=='1')return;
         var fails=q('captcha_fails')||'';
+        var reason=q('captcha_reason')||'';
         var head='人机验证未通过'+(fails?'（连续失败 '+fails+' 次）':'');
         var local=!config||config.provider==='local';
         var msg;
-        if(local)msg=head+'，已自动刷新验证码，请重新输入。';
+        if(reason)msg=head+'。服务端诊断：'+reason;
+        else if(local)msg=head+'，已自动刷新验证码，请重新输入。';
         else msg=head+'，服务端二次校验未通过，已重置验证，请重新完成验证。';
         if(config&&config.allowSkip&&config.skipAfterFailures){
             msg+=' 连续失败 '+config.skipAfterFailures+' 次后可使用「跳过人机验证」。';
         }
         if(!local)resetVerification();
         showNotice(msg);
+        if(reason)showDiagnostic(reason);
         setTimeout(function(){
             // 只有本地图形验证码需要刷新图片；第三方组件内部也有 img，绝不能误改
             if(local){

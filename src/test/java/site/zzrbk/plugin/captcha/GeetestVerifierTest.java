@@ -68,4 +68,33 @@ class GeetestVerifierTest {
         assertThat(GeetestVerifier.validCaptchaId("too-short")).isFalse();
         assertThat(GeetestVerifier.validCaptchaId(null)).isFalse();
     }
+
+    @Test
+    void diagnosesRequestLevelError() {
+        String result = GeetestVerifier.diagnose("{\"status\":\"error\",\"code\":\"-50103\","
+            + "\"msg\":\"not captcha\"}");
+        assertThat(result).contains("-50103").contains("not captcha");
+    }
+
+    @Test
+    void diagnosesValidationFailure() {
+        String result = GeetestVerifier.diagnose("{\"status\":\"success\",\"result\":\"fail\","
+            + "\"reason\":\"pass_token used\"}");
+        assertThat(result).contains("pass_token used");
+    }
+
+    @Test
+    void diagnosesNonJsonResponse() {
+        assertThat(GeetestVerifier.diagnose("unsupported node"))
+            .contains("不是有效 JSON");
+    }
+
+    @Test
+    void diagnosisNeverLeaksCaptchaArgs() {
+        String secret = "secret-pass-token-xyz";
+        String result = GeetestVerifier.diagnose("{\"status\":\"success\",\"result\":\"fail\","
+            + "\"reason\":\"pass_token used\",\"captcha_args\":{\"pass_token\":\"" + secret + "\"}}");
+        assertThat(result).doesNotContain(secret);
+        assertThat(result).contains("pass_token used");
+    }
 }
